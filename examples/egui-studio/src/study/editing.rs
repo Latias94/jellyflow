@@ -185,6 +185,7 @@ impl StudyScene {
         let connector = self.theme.cycle_branch_connector_style(&self.store, node);
         let label = match connector.and_then(|style| style.route) {
             Some(EdgeRoute::ForkSpine { .. }) => "Fork spine",
+            Some(EdgeRoute::OrganicTrunk { .. }) => "Organic trunk",
             Some(_) => "Curved underline",
             None => "Inherited connectors",
         };

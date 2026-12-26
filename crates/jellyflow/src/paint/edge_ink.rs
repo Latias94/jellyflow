@@ -247,6 +247,11 @@ impl<C> EdgeInkInput<C> {
         zoom: f32,
         default_width_px: f32,
     ) -> Self {
+        let mut style = style;
+        if item.trunk_group.is_some() {
+            style.source_marker = None;
+            style.source_backoff_px = 0.;
+        }
         Self {
             kind: item.kind,
             proxied: item.proxied,
@@ -431,6 +436,12 @@ pub struct ResolvedEdgeInk<C = [u8; 4]> {
     pub end_width_px: f32,
     /// Resting stroke width before interaction emphasis, suitable for shared fork trunks.
     pub resting_width_px: f32,
+    pub resting_end_width_px: f32,
+    pub role_multiplier: f32,
+    pub shared_leg: bool,
+    /// A solid, halo-free stem has the same resolved color at this junction.
+    pub matching_junction: bool,
+    pub(crate) zoom: f32,
     /// `true` iff an explicit positive finite `end_width` was requested.
     pub tapered: bool,
     pub cap: StrokeCap,
@@ -454,6 +465,50 @@ pub struct ResolvedEdgeInk<C = [u8; 4]> {
 }
 
 impl<C> ResolvedEdgeInk<C> {
+    /// Arc-length profile. The interactive factor has zero slope at both ends of its ramp.
+    pub fn width_at(&self, q: f32) -> f32 {
+        if !self.shared_leg {
+            return self.width_px + (self.end_width_px - self.width_px) * q;
+        }
+        let t = (q / 0.15).clamp(0., 1.);
+        let base = self.width_px + (self.resting_end_width_px - self.width_px) * q;
+        (base * (1. + (self.role_multiplier - 1.) * t * t * (3. - 2. * t)))
+            .clamp(1., crate::MAX_STROKE_WIDTH_PX)
+    }
+    /// Insert ramp samples even on a straight, two-vertex leg.
+    pub fn ramp_samples<'a>(
+        &self,
+        run: &'a [crate::StrokeSample],
+        interval: &crate::EdgeStrokeInterval,
+        out: &'a mut Vec<crate::StrokeSample>,
+    ) -> &'a [crate::StrokeSample] {
+        if !self.shared_leg || self.role_multiplier == 1. || run.len() < 2 {
+            return run;
+        }
+        out.clear();
+        out.push(run[0]);
+        for pair in run.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if interval.progress(a.distance_px) < 0.15 {
+                for i in 1..=8 {
+                    let d = interval.path.start
+                        + (interval.path.end - interval.path.start) * 0.15 * f64::from(i) / 8.;
+                    if d > a.distance_px && d < b.distance_px {
+                        let t = ((d - a.distance_px) / (b.distance_px - a.distance_px)) as f32;
+                        out.push(crate::StrokeSample {
+                            point: crate::ViewPoint::new(
+                                a.point.x + (b.point.x - a.point.x) * t,
+                                a.point.y + (b.point.y - a.point.y) * t,
+                            ),
+                            distance_px: d,
+                        });
+                    }
+                }
+            }
+            out.push(b);
+        }
+        out
+    }
     /// Returns the sanitized total extra halo diameter in logical pixels (`0.0` if no halo).
     #[must_use]
     pub fn halo_extra_width_px(&self) -> f32 {
@@ -463,7 +518,13 @@ impl<C> ResolvedEdgeInk<C> {
     /// Returns the wider of `width_px` and `end_width_px`.
     #[must_use]
     pub fn max_width_px(&self) -> f32 {
-        self.width_px.max(self.end_width_px)
+        let max = self.width_px.max(self.end_width_px);
+        if self.shared_leg {
+            max.max(self.width_px * self.role_multiplier)
+                .min(crate::MAX_STROKE_WIDTH_PX)
+        } else {
+            max
+        }
     }
 
     /// Returns the combined non-negative target backoff (host backoff + scene marker backoff).
@@ -641,6 +702,11 @@ pub fn resolve_edge_ink<C: Copy>(
         width_px: spec.width_px,
         end_width_px: spec.end_width_px,
         resting_width_px: spec.resting_width_px,
+        resting_end_width_px: spec.resting_end_width_px,
+        role_multiplier: spec.role_multiplier,
+        shared_leg: false,
+        matching_junction: false,
+        zoom: input.zoom,
         tapered: explicit_end_width.is_some(),
         cap: input.style.cap.unwrap_or_default(),
         dash: spec.dash,

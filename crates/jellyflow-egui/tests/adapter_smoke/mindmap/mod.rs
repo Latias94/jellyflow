@@ -233,6 +233,10 @@ fn derived_fork_paints_one_stem_and_preserves_interactive_child_identity() {
             let mut callbacks = FlowCanvasCallbacks::new(&mut render);
             let mut style = |s: &GraphStore, edge: EdgeStyleTarget| {
                 assert!(s.graph().edges.is_empty());
+                if let EdgeStyleTarget::SharedTrunk { member_count, .. } = edge {
+                    assert_eq!(member_count, 2);
+                    return EdgeStyle::default();
+                }
                 assert!(edge.is_derived_structural());
                 assert_eq!(edge.authored_edge(), None);
                 seen.push(edge);
@@ -539,6 +543,9 @@ fn fork_strokes_cover_both_arms_and_stems_on_mixed_and_uniform_wings() {
         let mut render = card;
         let mut callbacks = FlowCanvasCallbacks::new(&mut render);
         let mut style = |_: &GraphStore, edge: EdgeStyleTarget| {
+            if matches!(edge, EdgeStyleTarget::SharedTrunk { .. }) {
+                return EdgeStyle::default();
+            }
             calls += 1;
             let EdgeStyleTarget::Edge { root_branch, .. } = edge else {
                 panic!()

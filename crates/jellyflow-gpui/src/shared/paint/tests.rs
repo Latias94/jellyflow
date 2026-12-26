@@ -1,4 +1,4 @@
-use super::edges::{fork_path, paint_fork_trunks, resolve_test_wire};
+use super::edges::{paint_fork_trunks, resolve_test_wire};
 use super::grid::vignette_panels;
 use super::stroke::{
     add_outline, gradient_bands, ribbon_builder, screen_length, screen_segments, stroke_clip,
@@ -337,6 +337,22 @@ fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
         ViewSize::new(600., 480.),
         &InteractionPresentation::default(),
     );
+    // Only an adjacent prefix of the resting layer may move into the fill.
+    let mut order = plan.clone();
+    let last = order.shared_trunks.len() - 1;
+    let member = *order
+        .resting_edges
+        .iter()
+        .find(|e| e.trunk_group == Some(order.shared_trunks[last].group))
+        .unwrap();
+    let mut ordinary = member;
+    ordinary.trunk_group = None;
+    order.resting_edges = vec![member, ordinary, member];
+    order.elevated_edges = vec![member];
+    assert_eq!(super::edges::adjacent_legs(&order, last), &[member]);
+    assert!(super::edges::adjacent_legs(&order, 0).is_empty());
+    order.resting_edges.swap(0, 1);
+    assert!(super::edges::adjacent_legs(&order, last).is_empty());
     let appearance = CanvasAppearance::default();
     let green = hsla(0.4, 0.7, 0.5, 1.);
     let rose = hsla(0.95, 0.7, 0.5, 1.);
@@ -355,7 +371,7 @@ fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
                 .with_width(3.)
         },
         |trunks, color, width| {
-            let expected = if trunks[0].parent == root {
+            let expected = if trunks[0].group.parent == root {
                 (appearance.theme.edge_structural, 3.)
             } else {
                 (green, 3.)
@@ -364,8 +380,8 @@ fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
             painted.extend_from_slice(trunks);
         },
     );
-    assert_eq!(painted.len(), plan.fork_trunks.len());
-    assert!(painted.iter().all(|t| plan.fork_trunks.contains(t)));
+    assert_eq!(painted.len(), plan.shared_trunks.len());
+    assert!(painted.iter().all(|t| plan.shared_trunks.contains(t)));
     for item in &mut plan.resting_edges {
         item.emphasis = if item.effective_source == root || item.target == first_child {
             NodeEmphasis::Dimmed
@@ -374,6 +390,9 @@ fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
         };
     }
     let bounds = Bounds::new(pt(0., 0.), size(px(600.), px(480.)));
+    for t in &mut plan.shared_trunks {
+        t.all_dimmed = t.group.parent == root;
+    }
     let mut groups = 0;
     paint_fork_trunks(
         &plan,
@@ -391,25 +410,42 @@ fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
         },
         |trunks, color, width| {
             groups += 1;
-            assert_eq!(trunks.len(), 3);
+            assert_eq!(plan.trunk_commands(&trunks[0]).unwrap().len(), 6);
             assert_eq!(width, 6. * 1.12);
-            if trunks[0].parent == root {
+            if trunks[0].group.parent == root {
                 let mut expected = appearance.theme.edge_structural;
                 expected.a *= appearance.chrome.dimmed_edge_opacity;
                 assert_eq!(color, expected);
             } else {
                 assert_eq!(color.a, 0.5);
             }
-            let path = fork_path(
-                trunks,
-                bounds,
-                view.viewport(),
-                width,
-                &mut Default::default(),
-                &mut Vec::new(),
-            )
-            .build()
-            .unwrap();
+            let mut builder = super::stroke::ribbon_builder();
+            for pair in plan.trunk_commands(&trunks[0]).unwrap().as_chunks::<2>().0 {
+                let [
+                    jellyflow::PathCommand::MoveTo(a),
+                    jellyflow::PathCommand::LineTo(b),
+                ] = pair
+                else {
+                    panic!()
+                };
+                let run = [a, b].map(|p| jellyflow::StrokeSample {
+                    point: view.viewport().screen_point_for_canvas(*p).unwrap(),
+                    distance_px: a.distance_to(*p) as f64,
+                });
+                jellyflow::solve_ribbon_sections(
+                    &run,
+                    jellyflow::StrokeCap::Round,
+                    |_| width * 0.5,
+                    |sections| {
+                        super::stroke::add_outline(
+                            &mut builder,
+                            bounds.origin,
+                            &jellyflow::ribbon_outline_polygon(sections),
+                        )
+                    },
+                );
+            }
+            let path = builder.build().unwrap();
             let path = PaintedPath::new(path, 1., ContentMask { bounds }, color.into());
             let mut paints = Vec::new();
             path.append_to(&mut paints, &mut vec![], &mut vec![]);
@@ -419,19 +455,10 @@ fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
     );
     assert_eq!(groups, 2);
     for parent in [root, upper] {
-        let wing: Vec<_> = painted.iter().filter(|t| t.parent == parent).collect();
-        assert_eq!(wing.len(), 3);
+        let t = painted.iter().find(|t| t.group.parent == parent).unwrap();
+        let commands = plan.trunk_commands(t).unwrap();
         assert!(
-            wing.iter()
-                .any(|t| t.start.y == t.end.y && t.start.x < t.end.x)
-        );
-        assert!(
-            wing.iter()
-                .any(|t| t.start.x == t.end.x && t.start.y < t.end.y)
-        );
-        assert!(
-            wing.iter()
-                .any(|t| t.start.x == t.end.x && t.start.y > t.end.y)
+            matches!(commands,[jellyflow::PathCommand::MoveTo(a),jellyflow::PathCommand::LineTo(b),jellyflow::PathCommand::MoveTo(c),jellyflow::PathCommand::LineTo(d),jellyflow::PathCommand::MoveTo(e),jellyflow::PathCommand::LineTo(f)] if a.y==b.y && a.x<b.x && b==c && c==e && c.x==d.x && e.x==f.x && d.y>c.y && f.y<e.y)
         );
     }
 }
@@ -485,18 +512,18 @@ fn mixed_siblings_cannot_recolor_or_narrow_the_fork() {
     let (_, plan, _, _, resting_floating) = mixed_branches(jellyflow::EdgeRoute::fork_spine());
     assert_eq!(plan.resting_edges.len(), 3);
     assert_eq!(plan.elevated_edges.len(), 1);
-    assert!(!plan.elevated_edges[0].has_fork_trunk);
+    assert!(plan.elevated_edges[0].trunk_group.is_none());
     let fork = plan
         .resting_edges
         .iter()
-        .find(|item| item.has_fork_trunk)
+        .find(|item| item.trunk_group.is_some())
         .unwrap();
     let resting_floating = plan
         .resting_edges
         .iter()
         .find(|item| item.target == resting_floating)
         .unwrap();
-    assert!(!resting_floating.has_fork_trunk && !resting_floating.hovered);
+    assert!(resting_floating.trunk_group.is_none() && !resting_floating.hovered);
     assert!(
         plan.resting_edges
             .iter()
@@ -513,7 +540,7 @@ fn mixed_siblings_cannot_recolor_or_narrow_the_fork() {
             &CanvasAppearance::default(),
             1.,
             |_, item| {
-                if item.has_fork_trunk {
+                if item.trunk_group.is_some() {
                     EdgeStyle::default().with_color(green).with_width(5.)
                 } else if item.target == resting_floating.target {
                     EdgeStyle::default().with_color(orange).with_width(1.)
@@ -527,7 +554,7 @@ fn mixed_siblings_cannot_recolor_or_narrow_the_fork() {
             },
         );
         assert!(painted > 0);
-        assert_eq!(painted, plan.fork_trunks.len());
+        assert_eq!(painted, plan.shared_trunks.len());
     }
 
     // Invalid (zero, negative, NaN) style.width falls back to appearance.edge_stroke_width,
@@ -547,7 +574,7 @@ fn mixed_siblings_cannot_recolor_or_narrow_the_fork() {
                 painted += trunks.len();
             },
         );
-        assert_eq!(painted, plan.fork_trunks.len());
+        assert_eq!(painted, plan.shared_trunks.len());
     }
 }
 
@@ -1755,19 +1782,19 @@ fn native_wire_paint_rejects_nonfinite_backoffs_and_pads_culling_for_markers() {
                     assert!(!super::stroke::edge_intersects_bounds(
                         bounds,
                         viewport,
-                        line_view,
+                        line_view.commands,
                         unmarked.0.width_px + unmarked.marker_culling_extent(viewport.zoom),
                     ));
                     assert!(super::stroke::edge_intersects_bounds(
                         bounds,
                         viewport,
-                        line_view,
+                        line_view.commands,
                         target_arrow.0.width_px + target_arrow.marker_culling_extent(viewport.zoom),
                     ));
                     assert!(super::stroke::edge_intersects_bounds(
                         bounds,
                         viewport,
-                        line_view,
+                        line_view.commands,
                         source_arrow.0.width_px + source_arrow.marker_culling_extent(viewport.zoom),
                     ));
                     run("above_line_no_marker", unmarked, &above_line);

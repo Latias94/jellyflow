@@ -292,6 +292,7 @@ pub(super) struct FrameBuffers {
     label_scratch: jellyflow::paint::EdgeLabelPassScratch,
     minimap: jellyflow::MiniMapScene,
     strokes: crate::shared::paint::StrokeBuffers,
+    edge_styles: ResolvedEdgeStyles,
     overlays: jellyflow::paint::InteractionOverlayScene,
     pub(super) drop_scene: jellyflow::paint::DropPreviewScene,
     indicators: crate::shared::paint::IndicatorBuffers,
@@ -812,7 +813,8 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         if let Some(hitbox) = &state.camera_hitbox {
             self.install_camera_listeners(window, hitbox.clone(), &state.input_regions);
         }
-        let edge_styles = self.resolve_edge_styles(frame, cx);
+        let edge_styles = &mut state.buffers.edge_styles;
+        self.resolve_edge_styles(frame, cx, edge_styles);
         let phase = self.edge_anim_phase.get();
         let reduce_motion = self.engine.borrow().is_motion_disabled();
         let visible_canvas = self.layer_painter.as_ref().and_then(|_| {
@@ -855,9 +857,10 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                     view: self.engine.borrow().view(),
                     plan: &frame.edge_plan,
                     exiting: &frame.exiting_edges,
+                    exiting_trunks: &frame.exiting_trunks,
                     presentation: &frame.presentation,
                     appearance: &self.appearance,
-                    resolved_styles: &edge_styles,
+                    resolved_styles: edge_styles,
                     label_rects: &state.buffers.label_scratch,
                     scratch: &mut state.buffers.strokes,
                     edge_anim_phase: phase,
@@ -1335,15 +1338,19 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
         elements
     }
 
-    fn resolve_edge_styles(&self, frame: &FramePlan, cx: &App) -> ResolvedEdgeStyles {
-        let mut styles = ResolvedEdgeStyles::default();
+    fn resolve_edge_styles(&self, frame: &FramePlan, cx: &App, styles: &mut ResolvedEdgeStyles) {
+        styles.items.clear();
+        styles.preview = None;
         let Some(resolve) = &self.edge_style_resolver else {
-            return styles;
+            return;
         };
         let presentation = &frame.presentation;
         let plan = &frame.edge_plan;
         styles.items.reserve_exact(
-            plan.resting_edges.len() + plan.elevated_edges.len() + plan.summary_brackets.len(),
+            plan.resting_edges.len()
+                + plan.elevated_edges.len()
+                + plan.summary_brackets.len()
+                + plan.shared_trunks.len(),
         );
         for item in frame
             .edge_plan
@@ -1360,6 +1367,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             let target = EdgeStyleTarget::from_summary_bracket(item);
             styles.items.push(resolve(&self.source, &target, None, cx));
         }
+        for item in &plan.shared_trunks {
+            styles.items.push(resolve(
+                &self.source,
+                &EdgeStyleTarget::from_trunk(item),
+                None,
+                cx,
+            ));
+        }
         styles.preview = presentation.connection_preview.clone().map(|preview| {
             resolve(
                 &self.source,
@@ -1368,7 +1383,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                 cx,
             )
         });
-        styles
     }
 
     fn install_camera_listeners(

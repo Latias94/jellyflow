@@ -19,10 +19,10 @@ use jellyflow::{
 pub(super) fn edge_intersects_bounds(
     bounds: Bounds<Pixels>,
     viewport: ViewportTransform,
-    path: EdgePathView<'_>,
+    path: &[PathCommand],
     stroke_width: f32,
 ) -> bool {
-    if let [PathCommand::MoveTo(a), PathCommand::LineTo(b)] = path.commands {
+    if let [PathCommand::MoveTo(a), PathCommand::LineTo(b)] = path {
         let Some((a, b)) = viewport
             .screen_point_for_canvas(*a)
             .zip(viewport.screen_point_for_canvas(*b))
@@ -31,7 +31,7 @@ pub(super) fn edge_intersects_bounds(
         };
         return clip_segment_to_rect_f64(a, b, stroke_clip(bounds, stroke_width)).is_some();
     }
-    let Some(canvas_bounds) = path.conservative_bounds() else {
+    let Some(canvas_bounds) = jellyflow::commands_conservative_bounds(path) else {
         return false;
     };
     let Some(tl) = canvas_to_window(bounds.origin, viewport, canvas_bounds.origin) else {
@@ -188,6 +188,7 @@ pub(super) fn stroke_builder(width: f32, cap: StrokeCap) -> PathBuilder {
     }))
 }
 
+#[cfg(test)]
 pub(super) fn screen_length(a: ViewPoint, b: ViewPoint) -> f64 {
     (f64::from(b.x) - f64::from(a.x)).hypot(f64::from(b.y) - f64::from(a.y))
 }
@@ -241,6 +242,9 @@ pub(super) fn add_outline(builder: &mut PathBuilder, origin: ScreenPoint, points
 
 #[derive(Default)]
 pub(in crate::shared) struct StrokeBuffers {
+    pub(super) groups: jellyflow::TrunkStyleAccumulator<Hsla>,
+    pub(super) composite: Option<PathBuilder>,
+    ramp: Vec<jellyflow::StrokeSample>,
     pub(super) ribbon: RibbonScratch,
     walk: jellyflow::StrokeWalkScratch,
     pub(super) outline: Vec<ViewPoint>,
@@ -311,9 +315,7 @@ impl Wire {
         extra_halo_diameter: f32,
     ) -> f32 {
         let ink = &self.0;
-        let shaft_half = (ink.width_px
-            + (ink.end_width_px - ink.width_px) * interval.progress(distance) as f32)
-            * 0.5;
+        let shaft_half = ink.width_at(interval.progress(distance) as f32) * 0.5;
         (shaft_half + halo_per_side_spread_px(extra_halo_diameter)).min(MAX_STROKE_WIDTH_PX * 0.5)
     }
 
@@ -357,6 +359,24 @@ impl Wire {
         scratch: &mut StrokeBuffers,
         window: &mut Window,
     ) -> bool {
+        self.paint_commands(
+            bounds,
+            viewport,
+            path.commands,
+            (labels, crossing_gaps),
+            scratch,
+            window,
+        )
+    }
+    pub(super) fn paint_commands(
+        &self,
+        bounds: Bounds<Pixels>,
+        viewport: ViewportTransform,
+        path: &[PathCommand],
+        (labels, crossing_gaps): (&[ViewRect], &[EdgeCrossingGap]),
+        scratch: &mut StrokeBuffers,
+        window: &mut Window,
+    ) -> bool {
         let ink = &self.0;
         if !ink.source_backoff_px.is_finite() || !ink.target_backoff_px.is_finite() {
             return false;
@@ -373,6 +393,9 @@ impl Wire {
             ribbon: ribbon_scratch,
             gradient: bands,
             outline,
+            ramp,
+            composite,
+            ..
         } = scratch;
         let safe = stroke_clip(bounds, 4096.);
         let inside = |p| {
@@ -381,7 +404,11 @@ impl Wire {
                 .is_some_and(|pt| safe.contains_point(pt))
         };
         let native = self.native_eligible(labels, crossing_gaps)
-            && path.commands.iter().all(|cmd| match *cmd {
+            && !path
+                .iter()
+                .skip(1)
+                .any(|c| matches!(c, PathCommand::MoveTo(_)))
+            && path.iter().all(|cmd| match *cmd {
                 PathCommand::MoveTo(p) | PathCommand::LineTo(p) => inside(p),
                 PathCommand::CubicTo {
                     control1,
@@ -408,7 +435,7 @@ impl Wire {
             let curve = if direct {
                 None
             } else {
-                ScreenCubic::project(viewport, path.commands).and_then(ScreenCubic::measure)
+                ScreenCubic::project(viewport, path).and_then(ScreenCubic::measure)
             };
             if direct || curve.is_some() {
                 let mut trim = None;
@@ -457,7 +484,7 @@ impl Wire {
                             },
                         );
                     } else {
-                        append_commands(&mut builder, path.commands, |p| {
+                        append_commands(&mut builder, path, |p| {
                             canvas_to_window(bounds.origin, viewport, p)
                         });
                     }
@@ -477,7 +504,7 @@ impl Wire {
                 paint(0., ink.start_color);
                 if let Some((curve, interval)) = trim {
                     let poses = resolve_edge_marker_poses(
-                        path.commands,
+                        path,
                         &[],
                         &interval,
                         Some(&curve),
@@ -496,7 +523,7 @@ impl Wire {
         // One untrimmed polyline supplies marker poses, crossing gaps, label knockouts, halo,
         // and shaft while keeping absolute arc length through backoffs, holes, and clipping.
         let Some(prepared) = prepare_edge_stroke_into(
-            path.commands,
+            path,
             viewport,
             crossing_gaps,
             labels,
@@ -539,7 +566,10 @@ impl Wire {
                     || ink.dash.is_some()
                     || !knockouts.is_empty()
                     || !gaps.is_empty();
-                let mut builder = if ribbon {
+                let combine = composite.is_some() && extra == 0. && gradient.is_none();
+                let mut builder = if combine {
+                    composite.take().unwrap()
+                } else if ribbon {
                     ribbon_builder()
                 } else {
                     stroke_builder((ink.width_px + extra).min(MAX_STROKE_WIDTH_PX), cap)
@@ -563,6 +593,7 @@ impl Wire {
                                 interval.shaft.clone(),
                                 gaps,
                             );
+                            let run = ink.ramp_samples(run, &interval, ramp);
                             solve_ribbon_sections_with_caps(
                                 run,
                                 caps,
@@ -590,7 +621,9 @@ impl Wire {
                         }
                     },
                 );
-                if gradient.is_none()
+                if combine {
+                    *composite = Some(builder);
+                } else if gradient.is_none()
                     && let Ok(path) = builder.build()
                 {
                     window.paint_path(path, color);

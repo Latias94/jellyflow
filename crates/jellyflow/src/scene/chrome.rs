@@ -31,6 +31,7 @@ impl CanvasView {
         policy: &GraphPolicy,
         options: RenderLayoutOptions,
         plan: &mut RenderLayoutPlan,
+        hit_radius: f32,
         assign_emphasis: bool,
         live: Option<&crate::view::LiveEdgeRoutes>,
         offscreen_labels: &[crate::EdgeId],
@@ -45,24 +46,44 @@ impl CanvasView {
         let show_chrome = viewport.is_valid()
             && view_rect.is_positive_finite()
             && !presentation.has_active_gesture();
-        // The moving wire masks its resting route. Keep only the captured knob visible.
-        if let Some(crate::HitTarget::Reconnect(edge, endpoint)) = presentation.pressed_handle
-            && !plan.overview_mode
-            && options.show_reconnect_knobs
-            && let Some(facts) = source.edge(edge)
-            && let Some(route) = self.edge_route(edge).filter(|route| !route.proxied)
-        {
-            push_reconnect_knobs(
-                &mut plan.reconnect_knobs,
-                self.explicit_branch(&facts).is_some(),
-                policy,
-                &facts,
-                route,
-                viewport,
-                options,
-            );
-            plan.reconnect_knobs
-                .retain(|item| item.endpoint == endpoint);
+        // Resolve the complete selection in stable ID order, including in a
+        // deferred point query where the spatial index only returns nearby legs.
+        if !plan.overview_mode && options.show_reconnect_knobs {
+            let captured = match presentation.pressed_handle {
+                Some(crate::HitTarget::Reconnect(id, endpoint)) => Some((id, endpoint)),
+                _ => None,
+            };
+            for edge in self.selection.edges.iter().copied().chain(
+                captured
+                    .map(|c| c.0)
+                    .filter(|id| !self.selection.edges.contains(id)),
+            ) {
+                let Some(facts) = source.edge(edge) else {
+                    continue;
+                };
+                // A reconnect preview deliberately masks the captured resting route.
+                let route = live
+                    .filter(|_| captured.is_none_or(|(id, _)| id != edge))
+                    .and_then(|m| m.get(&edge))
+                    .map_or_else(|| self.edge_route(edge), Option::as_ref);
+                let Some(route) = route.filter(|r| !r.proxied) else {
+                    continue;
+                };
+                push_reconnect_knobs(
+                    &mut plan.reconnect_knobs,
+                    self.explicit_branch(&facts).is_some(),
+                    policy,
+                    &facts,
+                    route,
+                    viewport,
+                    options,
+                    hit_radius,
+                );
+            }
+            if let Some((id, endpoint)) = captured {
+                plan.reconnect_knobs
+                    .retain(|k| k.edge == id && k.endpoint == endpoint);
+            }
         }
         for &edge in plan.visible_edges.iter().chain(offscreen_labels) {
             let Some(facts) = source.edge(edge) else {
@@ -161,17 +182,6 @@ impl CanvasView {
                         .as_ref()
                         .map_or(NodeEmphasis::Normal, |r| r.edge_emphasis(edge)),
                 });
-            }
-            if !plan.overview_mode && options.show_reconnect_knobs && selected && !route.proxied {
-                push_reconnect_knobs(
-                    &mut plan.reconnect_knobs,
-                    self.explicit_branch(&facts).is_some(),
-                    policy,
-                    &facts,
-                    &route,
-                    viewport,
-                    options,
-                );
             }
         }
     }
@@ -344,6 +354,75 @@ pub(super) fn fill_group_resize_chrome<S: GraphSource + ?Sized>(
     }
 }
 
+/// Walk the first half of the exclusive leg. Each collision advances to the
+/// far boundary of the occupied disk. Hide a knob if no free position remains.
+pub(super) fn separated_knob(
+    segments: &[crate::EdgePathSegment],
+    viewport: ViewportTransform,
+    radius: f32,
+    occupied: impl Iterator<Item = ViewPoint> + Clone,
+) -> Option<ViewPoint> {
+    let origin = viewport.screen_point_for_canvas(segments.first()?.from)?;
+    let mut remaining = segments
+        .iter()
+        .map(|s| s.from.distance_to(s.to))
+        .sum::<f32>()
+        * 0.5;
+    let spacing = 2. * radius.max(0.) + 1.;
+    for s in segments {
+        let len = s.from.distance_to(s.to);
+        if len == 0. {
+            continue;
+        }
+        let mut start = viewport.screen_point_for_canvas(s.from)?;
+        let end = viewport.screen_point_for_canvas(s.from.lerp(s.to, (remaining / len).min(1.)))?;
+        let last = remaining <= len;
+        remaining -= len;
+        loop {
+            let (center, distance) = if start.distance_to(origin) < 18. {
+                (origin, 18.)
+            } else if let Some(p) = occupied.clone().find(|p| p.distance_to(start) < spacing) {
+                (p, spacing)
+            } else {
+                return Some(start);
+            };
+            if end.distance_to(center) < distance {
+                if last {
+                    return occupied
+                        .clone()
+                        .all(|p| p.distance_to(end) >= spacing)
+                        .then_some(end);
+                }
+                break;
+            }
+            let at = |t| {
+                ViewPoint::new(
+                    start.x + (end.x - start.x) * t,
+                    start.y + (end.y - start.y) * t,
+                )
+            };
+            let (mut lo, mut hi) = (0., 1.);
+            for _ in 0..24 {
+                let t = (lo + hi) * 0.5;
+                if at(t).distance_to(center) < distance {
+                    lo = t;
+                } else {
+                    hi = t;
+                }
+            }
+            let next = at(hi);
+            if next == start {
+                break;
+            }
+            start = next;
+        }
+        if last {
+            break;
+        }
+    }
+    None
+}
+#[allow(clippy::too_many_arguments)]
 fn push_reconnect_knobs(
     out: &mut Vec<ReconnectKnobItem>,
     parent_only: bool,
@@ -352,9 +431,9 @@ fn push_reconnect_knobs(
     route: &CachedEdgeRoute,
     viewport: ViewportTransform,
     options: RenderLayoutOptions,
+    hit_radius: f32,
 ) {
-    // The reconnect handle belongs to the exclusive leg, never the shared stem.
-    let Some(&crate::PathCommand::MoveTo(first)) = route.path.commands.first() else {
+    let Some(first) = route.flattened.segments.first().map(|s| s.from) else {
         return;
     };
     let (Some(start), Some(end)) = (
@@ -363,7 +442,7 @@ fn push_reconnect_knobs(
     ) else {
         return;
     };
-    if start.distance_to(end) < 28.0 {
+    if route.trunk_segment.is_none() && start.distance_to(end) < 28.0 {
         return;
     }
     let inset = if options.reconnect_knob_inset_px.is_finite()
@@ -377,7 +456,7 @@ fn push_reconnect_knobs(
         (EdgeEndpoint::Source, EdgePathAnchor::Source, start, inset),
         (EdgeEndpoint::Target, EdgePathAnchor::Target, end, -inset),
     ] {
-        if (!parent_only || endpoint == EdgeEndpoint::Source)
+        if (!parent_only && start.distance_to(end) >= 28. || endpoint == EdgeEndpoint::Source)
             && policy.edge_reconnectable(edge, endpoint)
             && let Ok(sample) = route.path.sample(anchor)
         {
@@ -385,11 +464,37 @@ fn push_reconnect_knobs(
                 screen.x + sample.tangent.x * inset,
                 screen.y + sample.tangent.y * inset,
             );
+            let group = route
+                .trunk_segment
+                .filter(|_| endpoint == EdgeEndpoint::Source)
+                .map(|p| {
+                    p.group_geometry(
+                        route.effective_source,
+                        route.endpoints.source.position,
+                        edge.source_anchor.port_id(),
+                    )
+                    .0
+                });
+            let screen_pos = if group.is_some() {
+                let occupied = out
+                    .iter()
+                    .filter(|k| k.group == group)
+                    .map(|k| k.screen_pos);
+                let Some(pos) =
+                    separated_knob(&route.flattened.segments, viewport, hit_radius, occupied)
+                else {
+                    continue;
+                };
+                pos
+            } else {
+                screen_pos
+            };
             if viewport_rect(options.viewport_size).contains_point(screen_pos) {
                 out.push(ReconnectKnobItem {
                     hover_progress: 0.,
                     edge: edge.id,
                     endpoint,
+                    group,
                     screen_pos,
                 });
             }

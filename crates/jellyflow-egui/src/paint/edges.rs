@@ -2,8 +2,8 @@ use super::*;
 
 use super::markers::marker;
 use jellyflow::{
-    EdgeVisualOptions, EdgeVisualRole, prepare_edge_stroke_into, resolve_edge_visual_spec,
-    resolve_edge_visual_state, resolve_summary_bracket_visual_state,
+    EdgeVisualRole, prepare_edge_stroke_into, resolve_edge_visual_state,
+    resolve_summary_bracket_visual_state,
 };
 
 pub(crate) type LabelBounds = jellyflow::paint::EdgeLabelPassScratch;
@@ -21,10 +21,27 @@ pub(crate) struct EdgePainter<'a> {
 
 #[derive(Default)]
 pub(crate) struct EdgeBatch {
+    pub(crate) exiting_trunks: Vec<jellyflow::ExitingTrunkItem>,
     shapes: Vec<Shape>,
     walk: jellyflow::StrokeWalkScratch,
-    wings: ForkWingAccumulator<Color32>,
+    groups: TrunkStyleAccumulator<Color32>,
+    styles: Vec<crate::EdgeStyle>,
+    arms: Vec<Pos2>,
     scratch: ribbon::Scratch,
+}
+
+pub(super) fn can_paint_tee(ink: &ResolvedEdgeInk<Color32>) -> bool {
+    ink.start_color.a() < 255
+        && ink.dash.is_none()
+        && ink.cap == jellyflow::StrokeCap::Round
+        && ink.halo.is_none()
+        && !ink.has_gradient
+        && ink.width_px == ink.end_width_px
+        && ink.source_marker == EdgeMarkerKind::None
+        && ink.target_marker == EdgeMarkerKind::None
+        && ink.source_backoff_px == 0.
+        && ink.target_backoff_px == 0.
+        && ink.target_marker_backoff_px == 0.
 }
 
 impl EdgePainter<'_> {
@@ -43,37 +60,116 @@ impl EdgePainter<'_> {
         let dim_opacity = dimmed_opacity(&self.appearance);
         let zoom = self.projection.viewport.zoom;
         let default_width = base_width(Some(self.appearance.edge_width), 2.0);
-        // Reserve the back layer so even stateful resolvers run only once per branch.
-        self.batch
-            .shapes
-            .resize(plan.fork_trunks.len(), Shape::Noop);
-        self.batch.wings.clear();
+        self.batch.groups.retain_exits(&self.batch.exiting_trunks);
+        for index in 0..self.batch.exiting_trunks.len() {
+            let ghost = self.batch.exiting_trunks[index];
+            let input = self
+                .batch
+                .groups
+                .exiting_input(&ghost, zoom, default_width)
+                .with_dimmed_edge_opacity(dim_opacity);
+            if let Some(mut ink) = resolve_color32_ink(input, &palette) {
+                self.batch.groups.finish_stem(&ghost.trunk, &mut ink);
+                self.path(ghost.commands(), &ink, &[], &[]);
+            }
+        }
+        self.batch.styles.clear();
+        self.batch.groups.clear();
+        for item in plan.resting_edges.iter().chain(&plan.elevated_edges) {
+            let role = resolve_edge_visual_state(item, presentation);
+            let style = callbacks.resolve_edge_style(
+                source,
+                EdgeStyleTarget::from_edge_item(item, presentation),
+                role,
+            );
+            self.batch.styles.push(style);
+            self.batch.groups.record_edge_item(
+                item,
+                style,
+                palette.base_color(item.kind, item.proxied),
+                default_width,
+            );
+        }
+        for t in &plan.shared_trunks {
+            let Some(commands) = plan.trunk_commands(t) else {
+                continue;
+            };
+            let style = callbacks.resolve_edge_style(
+                source,
+                EdgeStyleTarget::from_trunk(t),
+                EdgeVisualRole::Default,
+            );
+            let input = self
+                .batch
+                .groups
+                .resolve(t, style, zoom, default_width)
+                .with_dimmed_edge_opacity(dim_opacity)
+                .with_motion(self.reduce_motion, self.time);
+            let Some(mut ink) = resolve_color32_ink(input, &palette) else {
+                continue;
+            };
+            self.batch.groups.finish_stem(t, &mut ink);
+            let gaps = plan.trunk_crossing_gaps(t);
+            if let jellyflow::TrunkGeometryKind::OrthogonalFork { junction } = t.geometry
+                && can_paint_tee(&ink)
+                && gaps.is_empty()
+                && let Some(joint) = self.projection.canvas(junction)
+                && self.clip.expand(ink.width_px).contains(joint)
+            {
+                let mut fork = ribbon::Fork::new(joint, Stroke::new(ink.width_px, ink.start_color));
+                fork.arms = std::mem::take(&mut self.batch.arms);
+                fork.arms.clear();
+                for pair in commands.as_chunks::<2>().0 {
+                    if let [PathCommand::MoveTo(a), PathCommand::LineTo(b)] = pair {
+                        if *b == junction {
+                            fork.stem = self.projection.canvas(*a);
+                        } else if let Some(end) = self.projection.canvas(*b) {
+                            fork.arms.push(end);
+                        }
+                    }
+                }
+                self.batch
+                    .shapes
+                    .push(fork.shape(self.pixels_per_point, &mut self.batch.scratch));
+                self.batch.arms = fork.arms;
+            } else if matches!(
+                t.geometry,
+                jellyflow::TrunkGeometryKind::OrthogonalFork { .. }
+            ) && gaps.is_empty()
+                && ink.dash.is_none()
+                && !ink.has_gradient
+                && ink.target_marker == EdgeMarkerKind::None
+                && ink.target_backoff_px == 0.
+            {
+                // Preserve separate caps and sections at coincident subpath endpoints.
+                for arm in commands.as_chunks::<2>().0 {
+                    animated |= self.path(arm, &ink, &[], &[]);
+                    ink.source_marker = EdgeMarkerKind::None;
+                    ink.source_backoff_px = 0.;
+                }
+            } else {
+                animated |= self.path(commands, &ink, &[], gaps);
+            }
+        }
+        let mut index = 0;
         for (elevated, edges) in [(false, &plan.resting_edges), (true, &plan.elevated_edges)] {
             for item in edges {
+                let style = self.batch.styles[index];
+                index += 1;
                 let Some(path) = plan.path(item, view) else {
                     continue;
                 };
-                let role = resolve_edge_visual_state(item, presentation);
-                let target = EdgeStyleTarget::from_edge_item(item, presentation);
-                let authored_edge = target.authored_edge();
-                let style = callbacks.resolve_edge_style(source, target, role);
                 let input =
                     EdgeInkInput::from_edge_item(item, presentation, style, zoom, default_width)
                         .with_dimmed_edge_opacity(dim_opacity)
                         .with_motion(self.reduce_motion, self.time);
-                let Some(ink) = resolve_color32_ink(input, &palette) else {
+                let Some(mut ink) = resolve_color32_ink(input, &palette) else {
                     continue;
                 };
-                let resting_opacity = finite_opacity(style.opacity.unwrap_or(1.0), 1.0)
-                    * finite_opacity(item.lod_opacity, 1.0);
-                let resting_color = style
-                    .color
-                    .unwrap_or_else(|| palette.base_color(item.kind, item.proxied))
-                    .gamma_multiply(resting_opacity);
-                self.batch
-                    .wings
-                    .record_edge_item(item, resting_color, ink.resting_width_px);
-                let bounds = authored_edge.map_or(&[][..], |id| labels.knockouts_for_edge(id));
+                self.batch.groups.join_leg(item, &mut ink);
+                let bounds = item
+                    .authored_edge()
+                    .map_or(&[][..], |id| labels.knockouts_for_edge(id));
                 animated |= self.path(path.commands, &ink, bounds, plan.crossing_gaps(item));
             }
             for item in &plan.summary_brackets {
@@ -94,70 +190,7 @@ impl EdgePainter<'_> {
             }
         }
         let mut shapes = std::mem::take(&mut self.batch.shapes);
-        let mut junctions = FxHashMap::default();
-        let trunk_width = resolve_edge_visual_spec(EdgeVisualOptions::new(
-            EdgeKind::Structural,
-            zoom,
-            default_width,
-        ))
-        .map_or(default_width, |spec| spec.resting_width_px);
-        for (slot, trunk) in plan.fork_trunks.iter().enumerate() {
-            let key = (trunk.parent, trunk.side);
-            let (mut color, width, dimmed) =
-                self.batch
-                    .wings
-                    .resolve(trunk.parent, trunk.side, theme.structural, trunk_width);
-            if dimmed {
-                color = color.gamma_multiply(dim_opacity);
-            }
-            let stroke = Stroke::new(width, color);
-            let (Some(a), Some(b)) = (
-                self.projection.canvas(trunk.start),
-                self.projection.canvas(trunk.end),
-            ) else {
-                continue;
-            };
-            let clip = self.clip.expand(width + 1.);
-            let Some((start, end)) =
-                clip_segment_to_rect_f64(view_point(a), view_point(b), screen_clip(clip))
-            else {
-                continue;
-            };
-            let [from, to] = [start, end].map(|t| {
-                let at = |x: f32, y: f32| egui::lerp(f64::from(x)..=f64::from(y), t) as f32;
-                pos2(at(a.x, b.x), at(a.y, b.y))
-            });
-            if from.distance_sq(to) <= 1e-6 {
-                continue;
-            }
-            let horizontal = matches!(trunk.side, HandlePosition::Left | HandlePosition::Right);
-            let stem = horizontal == (a.y == b.y);
-            let joint = if stem { b } else { a };
-            if color.a() < 255 && clip.contains(joint) {
-                let (_, fork) = junctions
-                    .entry((key, joint.x.to_bits(), joint.y.to_bits()))
-                    .or_insert_with(|| (slot, ribbon::Fork::new(joint, stroke)));
-                if stem {
-                    fork.stem = Some(from);
-                } else {
-                    fork.arms.push(to);
-                }
-            } else {
-                shapes[slot] = ribbon::trunk(
-                    from,
-                    to,
-                    stroke,
-                    self.pixels_per_point,
-                    &mut self.batch.scratch,
-                );
-            }
-        }
-        for (slot, fork) in junctions.into_values() {
-            shapes[slot] = fork.shape(self.pixels_per_point, &mut self.batch.scratch);
-        }
-        // Deferred fork slots now have their final colors. Merge the back
-        // layer with the first ribbon only if nothing separates them.
-        if !plan.fork_trunks.is_empty() {
+        if !plan.shared_trunks.is_empty() {
             shapes.retain(|shape| !matches!(shape, Shape::Noop));
             shapes.dedup_by(|next, previous| {
                 if let (Shape::Mesh(next), Shape::Mesh(previous)) = (next, previous)

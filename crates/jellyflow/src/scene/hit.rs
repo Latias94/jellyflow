@@ -988,32 +988,43 @@ impl HitPlan {
         let chrome = &mut geometry.chrome;
         clip.cull(layout, handle_radius, &mut chrome.bands_scratch);
         chrome.branch_handles.clear();
-        chrome.branch_handles.extend(
-            view.selection()
-                .structural_branches
-                .iter()
-                .copied()
-                .filter_map(|child| {
-                    if !options.show_reconnect_knobs
-                        || layout.lod == NodeLod::Overview
-                        || presentation.gesture_active
-                        || !view.can_drag_node(&source.policy(), &source.node(child)?)
-                    {
-                        return None;
-                    }
-                    let route = live
-                        .structural
-                        .get(&child)
-                        .map_or_else(|| view.structural_route(child), Option::as_ref)?;
-                    let start = clip.branch_handle(
-                        layout.viewport,
-                        route.flattened.segments.first()?.from,
-                        route.endpoints.target.point,
-                        handle_radius,
-                    )?;
-                    Some((child, start))
-                }),
-        );
+        let route_for = |child| {
+            live.structural
+                .get(&child)
+                .map_or_else(|| view.structural_route(child), Option::as_ref)
+        };
+        if options.show_reconnect_knobs
+            && layout.lod != NodeLod::Overview
+            && !presentation.gesture_active
+        {
+            for &child in &view.selection().structural_branches {
+                if !source
+                    .node(child)
+                    .is_some_and(|n| view.can_drag_node(&source.policy(), &n))
+                {
+                    continue;
+                }
+                let Some(route) = route_for(child) else {
+                    continue;
+                };
+                let group = |r: &crate::CachedStructuralRoute| {
+                    r.trunk_segment.map(|p| {
+                        p.group_geometry(r.parent, r.endpoints.source.position, None)
+                            .0
+                    })
+                };
+                let key = group(route);
+                let occupied = chrome
+                    .branch_handles
+                    .iter()
+                    .filter_map(|&(id, p)| (group(route_for(id)?) == key).then_some(p));
+                if let Some(start) =
+                    clip.branch_handle(layout.viewport, route, handle_radius, occupied)
+                {
+                    chrome.branch_handles.push((child, start));
+                }
+            }
+        }
         chrome.connects.clear();
         chrome.connects.extend(handles.visible().copied());
         // A diagonal crossing can temporarily put a different side closest to the
@@ -1338,6 +1349,7 @@ impl HitPlan {
             // A direct press on the parent end of an unselected branch can
             // start a reconnect too. Keep the same clipping and span rules.
             if let crate::ViewEdgeId::Structural(child) = edge
+                && !view.selection().structural_branches.contains(&child)
                 && geometry.options.show_reconnect_knobs
                 && geometry.lod != NodeLod::Overview
                 && source
@@ -1347,7 +1359,6 @@ impl HitPlan {
                     .structural
                     .get(&child)
                     .map_or_else(|| view.structural_route(child), Option::as_ref)
-                && let Some(segment) = route.flattened.segments.first()
                 && let Some(start) = HandleClip::new(
                     geometry.options.viewport_size,
                     &self.occluders,
@@ -1355,9 +1366,9 @@ impl HitPlan {
                 )
                 .branch_handle(
                     geometry.viewport,
-                    segment.from,
-                    route.endpoints.target.point,
+                    route,
                     geometry.handle_radius,
+                    std::iter::empty(),
                 )
                 && start.distance_to(point) <= geometry.handle_radius
             {
@@ -1700,6 +1711,7 @@ impl HitPlan {
                 &chrome.policy,
                 options,
                 plan,
+                geometry.handle_radius,
                 false,
                 Some(&geometry.edge_overrides),
                 &[],
@@ -1984,13 +1996,21 @@ impl<'a> HandleClip<'a> {
     fn branch_handle(
         self,
         viewport: ViewportTransform,
-        first: crate::CanvasPoint,
-        last: crate::CanvasPoint,
+        route: &crate::CachedStructuralRoute,
         radius: f32,
+        occupied: impl Iterator<Item = ViewPoint> + Clone,
     ) -> Option<ViewPoint> {
-        let start = viewport.screen_point_for_canvas(first)?;
-        let end = viewport.screen_point_for_canvas(last)?;
-        (start.distance_to(end) >= 28.0 && self.visible(start, radius)).then_some(start)
+        let segments = &route.flattened.segments;
+        let start = viewport.screen_point_for_canvas(segments.first()?.from)?;
+        let end = viewport.screen_point_for_canvas(route.endpoints.target.point)?;
+        let knob = if route.trunk_segment.is_some() {
+            super::chrome::separated_knob(segments, viewport, radius, occupied)?
+        } else {
+            start
+        };
+        ((route.trunk_segment.is_some() || start.distance_to(end) >= 28.)
+            && self.visible(knob, radius))
+        .then_some(knob)
     }
 
     fn visible(self, center: ViewPoint, radius: f32) -> bool {

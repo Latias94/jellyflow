@@ -160,6 +160,9 @@ impl StudyCanvasWorkspace {
                                 Some(EdgeRoute::ForkSpine { .. }) => {
                                     "Subtree uses fork connectors."
                                 }
+                                Some(EdgeRoute::OrganicTrunk { .. }) => {
+                                    "Subtree uses organic trunks."
+                                }
                                 Some(_) => "Subtree uses curved connectors with underlines.",
                                 None => "Subtree inherits its connector style.",
                             }

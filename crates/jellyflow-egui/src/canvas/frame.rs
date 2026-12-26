@@ -458,6 +458,10 @@ impl FlowCanvasState {
         {
             discard_or_repaint(overlays.ui.ctx(), "canvas hits superseded");
         }
+        edge_painter
+            .batch
+            .exiting_trunks
+            .clone_from(&frame.exiting_trunks);
         let (edge_shapes, mut animated) = edge_painter.edges(
             target,
             overlays.engine.view(),

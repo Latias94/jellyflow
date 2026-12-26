@@ -2,7 +2,7 @@ use crate::geometry::CanvasPoint;
 use crate::model::{EdgeRoute, HandlePosition};
 
 use super::anchors::{Axis, handle_dir};
-use super::orthogonal::coord;
+
 use super::parallel::chord_normal;
 use super::path::{
     add_checked, edge_center_label, interpolate_f64, polyline_midpoint_label, translate_checked,
@@ -40,7 +40,7 @@ pub(crate) fn refill_route(
     let offset = lane as f32;
     if matches!(
         route,
-        EdgeRoute::ForkSpine { .. } | EdgeRoute::Polyline { .. }
+        EdgeRoute::OrganicTrunk { .. } | EdgeRoute::ForkSpine { .. } | EdgeRoute::Polyline { .. }
     ) && !route.is_valid()
     {
         return None;
@@ -122,6 +122,7 @@ pub(crate) fn refill_route(
                 | EdgeRoute::Orthogonal { .. }
                 | EdgeRoute::Arc { .. }
                 | EdgeRoute::Bezier { .. }
+                | EdgeRoute::OrganicTrunk { .. }
                 | EdgeRoute::MindmapBranch { .. } => 0.,
             };
             if radius != 0. {
@@ -151,10 +152,29 @@ pub(crate) fn refill_route(
             EdgeRoute::Arc { curvature, center } => {
                 refill_arc_path(ends, curvature, center, &mut path, lane)?
             }
+            EdgeRoute::OrganicTrunk {
+                stem_offset,
+                curvature,
+                underline,
+                ..
+            } => {
+                if organic_eligible(source, target, stem_offset) {
+                    let part = refill_organic(&mut path, route, ends, offset)?;
+                    if let super::SharedTrunkPart::OrganicStem {
+                        start, junction, ..
+                    } = part
+                    {
+                        path.commands[0] = PathCommand::LineTo(junction);
+                        path.commands.insert(0, PathCommand::MoveTo(start));
+                    }
+                } else {
+                    refill_branch(source, target, curvature, underline, 14., offset, &mut path)?;
+                }
+            }
             EdgeRoute::MindmapBranch {
                 curvature,
                 underline,
-            } => refill_branch(source, target, curvature, underline, offset, &mut path)?,
+            } => refill_branch(source, target, curvature, underline, 14., offset, &mut path)?,
             EdgeRoute::ForkSpine {
                 spine_offset,
                 border_radius,
@@ -443,14 +463,68 @@ pub fn mindmap_branch_edge_path(
     underline: bool,
 ) -> Option<EdgePath> {
     let mut path = EdgePath::empty();
-    refill_branch(source, target, curvature, underline, 0., &mut path)?;
+    refill_branch(source, target, curvature, underline, 14., 0., &mut path)?;
     Some(path)
+}
+pub(crate) fn organic_eligible(
+    source: EdgeEndpointPosition,
+    target: EdgeEndpointPosition,
+    stem: f32,
+) -> bool {
+    let u = handle_dir(source.position);
+    let dx = project_delta(source.point, target.point, u);
+    source.position != target.position
+        && stem > 0.
+        && dx >= f64::from(stem) + 16.
+        && translate_checked(source.point, u, stem).is_some_and(|j| j != source.point)
+}
+fn project_delta(a: CanvasPoint, b: CanvasPoint, u: CanvasPoint) -> f64 {
+    (f64::from(b.x) - f64::from(a.x)) * f64::from(u.x)
+        + (f64::from(b.y) - f64::from(a.y)) * f64::from(u.y)
+}
+/// The caller decides eligibility on canonical endpoints before fan-out. A target
+/// on a perpendicular side may move along the stem axis during fan-out.
+pub(crate) fn refill_organic(
+    path: &mut EdgePath,
+    route: EdgeRoute,
+    ends: EdgePosition,
+    lane: f32,
+) -> Option<super::SharedTrunkPart> {
+    let EdgeRoute::OrganicTrunk {
+        stem_offset,
+        curvature,
+        min_tangent_run,
+        underline,
+    } = route
+    else {
+        return None;
+    };
+    let mut source = ends.source;
+    let start = source.point;
+    let junction = translate_checked(start, handle_dir(source.position), stem_offset)?;
+    source.point = junction;
+    let part = super::SharedTrunkPart::OrganicStem {
+        start,
+        junction,
+        stem_offset,
+    };
+    refill_branch(
+        source,
+        ends.target,
+        curvature,
+        underline,
+        min_tangent_run,
+        lane,
+        path,
+    )?;
+    Some(part)
 }
 fn refill_branch(
     source: EdgeEndpointPosition,
     target: EdgeEndpointPosition,
     curvature: f32,
     underline: bool,
+    min_run: f32,
     offset: f32,
     path: &mut EdgePath,
 ) -> Option<()> {
@@ -462,22 +536,39 @@ fn refill_branch(
     } else {
         EdgeRoute::DEFAULT_MINDMAP_CURVATURE
     };
-    let control = |endpoint: EdgeEndpointPosition, other: CanvasPoint, factor: f32| {
-        let axis = Axis::for_handle(endpoint.position);
-        let span = (f64::from(coord(other, axis)) - f64::from(coord(endpoint.point, axis)))
-            .abs()
-            .max(24.0);
-        let dir = handle_dir(endpoint.position);
-        let shift =
-            |p: f32, d: f32| (f64::from(p) + f64::from(d) * span * f64::from(factor)) as f32;
-        let point = CanvasPoint::new(
-            shift(endpoint.point.x, dir.x),
-            shift(endpoint.point.y, dir.y),
-        );
-        point.is_finite().then_some(point)
+    let u = handle_dir(source.position);
+    let v = handle_dir(target.position);
+    // Subtract in f64 so finite endpoints on opposite sides of the canvas
+    // remain routable even when their distance is larger than f32::MAX.
+    let dx = project_delta(source.point, target.point, u);
+    let dy = project_delta(source.point, target.point, CanvasPoint::new(-u.y, u.x)).abs();
+    let span = dx.abs();
+    let excess = ((dy - 2. * span) / dy.max(f64::EPSILON)).max(0.);
+    let damp = 1. - 0.5 * excess * excess;
+    let minimum = f64::from(min_run).min(0.45 * span);
+    let parallel =
+        source.position == target.position || source.position.opposite() == target.position;
+    let c = f64::from(c);
+    // Order both controls along the direction of travel, even for backward
+    // spans. Conflicting same-side handles use the direct, unshared tangent.
+    let h0 = (span * c.min(if parallel { 0.5 } else { 0.65 }) * damp).max(minimum);
+    let along = project_delta(source.point, target.point, v);
+    let h1 = if parallel {
+        h0.min(span - h0)
+    } else {
+        (dy * (1. - 0.5 * c) * damp)
+            .max(minimum)
+            .min(dy)
+            .min(span - h0)
     };
-    let control1 = control(source, target.point, c)?;
-    let control2 = control(target, source.point, 1.0 - c * 0.5)?;
+    let control = |p: CanvasPoint, dir: CanvasPoint, h: f64| {
+        CanvasPoint::new(
+            (f64::from(p.x) + f64::from(dir.x) * h) as f32,
+            (f64::from(p.y) + f64::from(dir.y) * h) as f32,
+        )
+    };
+    let control1 = control(source.point, u, h0.copysign(dx));
+    let control2 = control(target.point, v, -h1.copysign(along));
     let commands = &mut path.commands;
     commands.clear();
     commands.push(PathCommand::MoveTo(source.point));
@@ -495,7 +586,12 @@ fn refill_branch(
         let between_controls = lerp(control1, control2);
         let left = lerp(source_control, between_controls);
         let right = lerp(between_controls, target_control);
-        let lane = chord_normal(source.point, target.point).scale(offset);
+        let mut lane = chord_normal(source.point, target.point).scale(offset);
+        if span > 1e-3 {
+            // A purely lateral displacement preserves the full requested lane
+            // distance without disturbing the ordered forward controls.
+            lane = CanvasPoint::new(-u.y, u.x).scale(offset * dx.signum() as f32);
+        }
         let point = add_checked(lerp(left, right), lane)?;
         commands.push(PathCommand::CubicTo {
             control1: source_control,

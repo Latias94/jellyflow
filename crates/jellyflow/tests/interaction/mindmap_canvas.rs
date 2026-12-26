@@ -389,16 +389,14 @@ fn derived_projection_is_typed_and_fork_trunks_are_paint_only() {
     );
     let plan = frame(&mut engine, &store, VIEWPORT);
     let paint = &plan.edge_plan;
-    assert_eq!(paint.fork_trunks.len(), 2); // horizontal stem and vertical spine
-    assert_eq!(
-        paint
-            .fork_trunks
-            .iter()
-            .filter(|t| t.start.y == t.end.y)
-            .count(),
-        1
+    assert_eq!(paint.shared_trunks.len(), 1);
+    let t = &paint.shared_trunks[0];
+    assert_eq!(t.group.parent, parent);
+    let commands = paint.trunk_commands(t).unwrap();
+    assert_eq!(commands.len(), 4);
+    assert!(
+        matches!(commands,[jellyflow::PathCommand::MoveTo(a),jellyflow::PathCommand::LineTo(b),jellyflow::PathCommand::MoveTo(c),jellyflow::PathCommand::LineTo(d)] if a.y==b.y && b==c && c.x==d.x)
     );
-    assert_eq!(paint.fork_trunks[0].parent, parent);
     assert_eq!(paint.resting_edges.len(), 3);
     assert!(
         paint
@@ -1332,7 +1330,11 @@ fn fork_spine_cut_ignores_shared_runs_and_only_hits_one_exclusive_leg() {
             );
             let plan = frame(&mut engine, &store, VIEWPORT);
             assert_eq!(
-                plan.edge_plan.fork_trunks.len(),
+                plan.edge_plan
+                    .shared_trunks
+                    .iter()
+                    .map(|t| plan.edge_plan.trunk_commands(t).unwrap().len() / 2)
+                    .sum::<usize>(),
                 if offsets[0] * offsets[1] > 0. { 2 } else { 3 }
             );
             let axis = if vertical { 48. } else { 68. };
@@ -1392,9 +1394,9 @@ fn explicit_fork_offsets_have_distinct_paint_bounds_but_exclusive_hits() {
     let plan = frame(&mut engine, &store, VIEWPORT);
     assert_eq!(
         plan.edge_plan
-            .fork_trunks
+            .shared_trunks
             .iter()
-            .filter(|s| s.start.y == s.end.y)
+            .filter(|s|matches!(plan.edge_plan.trunk_commands(s).unwrap(),[jellyflow::PathCommand::MoveTo(a),jellyflow::PathCommand::LineTo(b),..] if a.y==b.y))
             .count(),
         2
     );

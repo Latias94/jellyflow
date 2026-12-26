@@ -18,7 +18,7 @@ mod node_layout;
 use crate::{InteractionPresentation, ViewPoint, ViewRect, ViewSize};
 
 use chrome::{push_resize_handles, shows_resize_handles};
-pub(crate) use edge_paint::collect_fork_trunks;
+
 use edge_paint::reconnecting_edge;
 
 pub use frame::{
@@ -34,8 +34,9 @@ pub(crate) use hit::{HandleClip, connect_handles, nearest_connect_handle_side, p
 pub use items::{
     BendHandleItem, CanvasHitTarget, CanvasPaintLayer, DynamicPath, EdgeLabelItem, EdgePaintItem,
     EdgePaintPlan, EdgePathRef, EdgePathView, ExitGhostReason, ExitingEdgeItem, ExitingNodeItem,
-    ForkTrunkPaintItem, NodeLayer, NodeLayoutItem, ReconnectKnobItem, RenderLayoutPlan,
-    ResizeHandleItem, SummaryBracketPaintItem,
+    ExitingTrunkItem, NodeLayer, NodeLayoutItem, ReconnectKnobItem, RenderLayoutPlan,
+    ResizeHandleItem, SharedTrunkPaintItem, SummaryBracketPaintItem, TrunkFamily,
+    TrunkGeometryKind, TrunkGroupKey,
 };
 pub use labels::{EdgeLabelCandidate, resolve_edge_label_rect, resolve_edge_label_rects};
 pub use lod::{NodeLod, RenderLayoutOptions, ZoomMeasurementPolicy};

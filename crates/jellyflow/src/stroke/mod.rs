@@ -12,8 +12,8 @@ use std::ops::Range;
 
 pub use crate::knockout::visible_segment_intervals_outside_rects_f64;
 use crate::{
-    EdgeKind, EdgeMarkerKind, EdgePaintItem, HandlePosition, MarkerMetrics, NodeEmphasis, NodeId,
-    SummaryBracketPaintItem, ViewPoint, ViewRect, ViewSize,
+    EdgeInkInput, EdgeKind, EdgeMarkerKind, EdgePaintItem, EdgeStyle, MarkerMetrics, NodeEmphasis,
+    SharedTrunkPaintItem, SummaryBracketPaintItem, TrunkGroupKey, ViewPoint, ViewRect, ViewSize,
 };
 pub use ribbon::{
     RibbonJoin, RibbonJoinGroup, RibbonScratch, RibbonSection, ribbon_outer_arc_steps,
@@ -245,6 +245,8 @@ pub struct EdgeVisualSpec {
     pub end_width_px: f32,
     /// Width before interaction feedback, for shared fork trunks.
     pub resting_width_px: f32,
+    pub resting_end_width_px: f32,
+    pub role_multiplier: f32,
     /// Total extra stroke diameter in logical pixels (capped at [`MAX_HALO_WIDTH_PX`]).
     /// Per-side radial spread is [`halo_per_side_spread_px`] (`2.75 px` per side for `5.5`).
     pub halo_width_px: f32,
@@ -323,6 +325,8 @@ pub fn resolve_edge_visual_spec(options: EdgeVisualOptions) -> Option<EdgeVisual
         width_px: (width * factor).clamp(1.0, MAX_STROKE_WIDTH_PX),
         end_width_px: (end_width * factor).clamp(1.0, MAX_STROKE_WIDTH_PX),
         resting_width_px: (width * resting_factor).min(MAX_STROKE_WIDTH_PX),
+        resting_end_width_px: (end_width * resting_factor).min(MAX_STROKE_WIDTH_PX),
+        role_multiplier: factor / resting_factor,
         halo_width_px: if halo_alpha > 0.0 { 5.5 } else { 0.0 },
         halo_alpha,
         dash,
@@ -939,95 +943,251 @@ pub fn walk_visible_stroke_runs_with_scratch(
     emitted
 }
 
-/// Base paint shared by a parent and side across all edge paint layers.
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[non_exhaustive]
-pub struct ForkWingStyle<C> {
-    pub shared_color: Option<C>,
-    pub min_width: f32,
-    pub all_dimmed: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct ForkWingAccumulator<C> {
-    wings: FxHashMap<(NodeId, HandlePosition), ForkWingStyle<C>>,
-}
-
-impl<C> Default for ForkWingAccumulator<C> {
-    fn default() -> Self {
-        Self {
-            wings: FxHashMap::default(),
+impl SharedTrunkPaintItem {
+    /// If the marker cannot fit between the requested inset and the junction,
+    /// pin its tip to the source. Carry only the excess clearance onto each leg.
+    pub(crate) fn split_backoff(
+        &self,
+        zoom: f32,
+        marker: EdgeMarkerKind,
+        scale: f32,
+        backoff: f32,
+    ) -> (f32, f32) {
+        if self.group.family != crate::TrunkFamily::OrganicTrunk {
+            return (backoff, 0.);
+        }
+        let metrics = crate::marker_metrics(marker, zoom, scale);
+        let extent = metrics
+            .length_px
+            .max(metrics.shaft_trim_px)
+            .max(metrics.center_inset_px + metrics.radius_px);
+        let excess = backoff.max(0.) + extent - self.stem_length * zoom;
+        if excess >= 0. {
+            (0., excess)
+        } else {
+            (backoff, 0.)
         }
     }
 }
 
-impl<C> ForkWingAccumulator<C> {
-    pub fn clear(&mut self) {
-        self.wings.clear();
-    }
+#[derive(Debug, Clone, Copy)]
+struct Junction<C> {
+    width: f32,
+    backoff: f32,
+    color: C,
+    plain: bool,
 }
 
-impl<C: Copy + PartialEq> ForkWingAccumulator<C> {
-    #[must_use]
+/// Resting style consensus is independent of LOD, feedback and paint order.
+#[derive(Debug, Clone)]
+pub struct TrunkStyleAccumulator<C> {
+    groups: FxHashMap<TrunkGroupKey, EdgeStyle<C>>,
+    junctions: FxHashMap<TrunkGroupKey, Junction<C>>,
+    retained: FxHashMap<TrunkGroupKey, EdgeStyle<C>>,
+}
+impl<C> Default for TrunkStyleAccumulator<C> {
+    fn default() -> Self {
+        Self {
+            groups: FxHashMap::default(),
+            junctions: FxHashMap::default(),
+            retained: FxHashMap::default(),
+        }
+    }
+}
+impl<C: Copy + PartialEq> TrunkStyleAccumulator<C> {
     pub fn new() -> Self {
         Self::default()
     }
-
-    pub fn record(
-        &mut self,
-        parent: NodeId,
-        side: HandlePosition,
-        color: C,
-        width: f32,
-        dimmed: bool,
-    ) {
-        self.wings
-            .entry((parent, side))
-            .and_modify(|wing| {
-                if wing.shared_color != Some(color) {
-                    wing.shared_color = None;
-                }
-                wing.min_width = wing.min_width.min(width);
-                wing.all_dimmed &= dimmed;
-            })
-            .or_insert(ForkWingStyle {
-                shared_color: Some(color),
-                min_width: width,
-                all_dimmed: dimmed,
-            });
+    pub fn clear(&mut self) {
+        self.groups.clear();
+        self.junctions.clear();
     }
-
-    pub fn record_edge_item(&mut self, item: &EdgePaintItem, color: C, width: f32) {
-        if item.has_fork_trunk {
-            self.record(
-                item.effective_source,
-                item.source_side,
-                color,
-                width,
-                item.emphasis == NodeEmphasis::Dimmed,
-            );
+    /// Keep native host styles across the fade without re-querying removed graph rows.
+    pub fn retain_exits(&mut self, ghosts: &[crate::ExitingTrunkItem]) {
+        self.retained
+            .retain(|key, _| ghosts.iter().any(|g| g.trunk.group == *key));
+        for ghost in ghosts {
+            let key = ghost.trunk.group;
+            if let Some(style) = self.groups.get(&key) {
+                self.retained.insert(key, *style);
+            }
         }
     }
-
-    #[must_use]
-    pub fn resolve(
+    pub fn exiting_input(
         &self,
-        parent: NodeId,
-        side: HandlePosition,
-        fallback_color: C,
-        fallback_width: f32,
-    ) -> (C, f32, bool) {
-        match self.wings.get(&(parent, side)) {
-            Some(wing) => (
-                wing.shared_color.unwrap_or(fallback_color),
-                wing.min_width,
-                wing.all_dimmed,
-            ),
-            None => (fallback_color, fallback_width, false),
+        ghost: &crate::ExitingTrunkItem,
+        zoom: f32,
+        width: f32,
+    ) -> EdgeInkInput<C> {
+        let t = &ghost.trunk;
+        let mut input = EdgeInkInput::new(
+            t.kind,
+            self.retained.get(&t.group).copied().unwrap_or_default(),
+            zoom,
+            width,
+        );
+        input.lod_opacity = t.lod_opacity * ghost.opacity;
+        input.hide_markers = t.hide_markers;
+        input.simplified_lod = t.all_simplified;
+        input.source_marker = t.source_marker;
+        input.source_marker_backoff_px = t.source_marker_backoff_px;
+        if t.all_dimmed {
+            input.role = EdgeVisualRole::Dimmed;
+        }
+        input.emphasis_dim = Some(f32::from(t.all_dimmed));
+        input.reduce_motion = true;
+        input
+    }
+    pub fn record_edge_item(
+        &mut self,
+        item: &EdgePaintItem,
+        style: EdgeStyle<C>,
+        fallback: C,
+        width: f32,
+    ) {
+        if let Some(key) = item.trunk_group {
+            self.record(key, style, fallback, width);
+        }
+    }
+    pub fn record(&mut self, key: TrunkGroupKey, style: EdgeStyle<C>, fallback: C, width: f32) {
+        let start = style
+            .width
+            .filter(|v| v.is_finite() && *v > 0.)
+            .unwrap_or(width);
+        let end = style
+            .end_width
+            .filter(|v| v.is_finite() && *v > 0.)
+            .unwrap_or(start);
+        let mut base = EdgeStyle::new().with_taper(start, end);
+        base.color = Some(style.color.unwrap_or(fallback));
+        base.opacity = Some(
+            style
+                .opacity
+                .filter(|v| v.is_finite())
+                .unwrap_or(1.)
+                .clamp(0., 1.),
+        );
+        base.cap = Some(style.cap.unwrap_or_default());
+        base.dash = style.dash;
+        base.marker_scale = style.marker_scale;
+        base.animated = style.animated;
+        base.speed = style.speed;
+        base.source_marker = style.source_marker;
+        base.source_marker_color = style.source_marker_color.or(style.marker_color);
+        base.source_backoff_px = style.source_backoff_px;
+        self.groups
+            .entry(key)
+            .and_modify(|g| {
+                if g.color != base.color {
+                    g.color = None;
+                }
+                if g.dash != base.dash {
+                    g.dash = None;
+                }
+                if g.marker_scale != base.marker_scale {
+                    g.marker_scale = None;
+                }
+                if g.animated != base.animated {
+                    g.animated = None;
+                }
+                if g.speed != base.speed {
+                    g.speed = None;
+                }
+                if g.cap != base.cap {
+                    g.cap = None;
+                }
+                if g.source_marker != base.source_marker {
+                    g.source_marker = None;
+                }
+                if g.source_marker_color != base.source_marker_color {
+                    g.source_marker_color = None;
+                }
+                g.source_backoff_px = g.source_backoff_px.max(base.source_backoff_px);
+                g.width = Some(g.width.unwrap().min(start));
+                g.end_width = Some(g.end_width.unwrap().min(end));
+                g.opacity = Some(g.opacity.unwrap().min(base.opacity.unwrap()));
+            })
+            .or_insert(base);
+    }
+    pub fn base(&self, key: TrunkGroupKey) -> EdgeStyle<C> {
+        self.groups.get(&key).copied().unwrap_or_default()
+    }
+    /// Apply explicit host overrides before computing either side of the junction.
+    pub fn resolve(
+        &mut self,
+        t: &SharedTrunkPaintItem,
+        mut style: EdgeStyle<C>,
+        zoom: f32,
+        width: f32,
+    ) -> EdgeInkInput<C> {
+        let g = self.base(t.group);
+        style.color = style.color.or(g.color);
+        style.opacity = style.opacity.or(g.opacity);
+        style.width = style.width.or(g.width);
+        style.end_width = style.end_width.or(g.end_width);
+        style.cap = style.cap.or(g.cap);
+        style.dash = style.dash.or(g.dash);
+        style.marker_scale = style.marker_scale.or(g.marker_scale);
+        style.animated = style.animated.or(g.animated);
+        style.speed = style.speed.or(g.speed);
+        style.source_marker = style.source_marker.or(g.source_marker);
+        style.source_marker_color = style.source_marker_color.or(g.source_marker_color);
+        style.source_backoff_px = style.source_backoff_px.max(g.source_backoff_px);
+        self.groups.insert(t.group, style);
+        let mut input = EdgeInkInput::new(t.kind, style, zoom, width);
+        input.lod_opacity = t.lod_opacity;
+        input.hide_markers = t.hide_markers;
+        input.simplified_lod = t.all_simplified;
+        input.source_marker = t.source_marker;
+        input.source_marker_backoff_px = t.source_marker_backoff_px;
+        if t.all_dimmed {
+            input.role = EdgeVisualRole::Dimmed;
+        }
+        input.emphasis_dim = Some(f32::from(t.all_dimmed));
+        input
+    }
+    /// Store the authoritative screen-space cross section after zoom and clamping.
+    pub fn finish_stem(&mut self, t: &SharedTrunkPaintItem, ink: &mut crate::ResolvedEdgeInk<C>) {
+        let w = ink.resting_width_px;
+        let joint = w + (ink.resting_end_width_px - w) * t.stem_taper_ratio;
+        ink.width_px = w;
+        ink.end_width_px = joint;
+        ink.tapered = w != joint;
+        let (backoff, excess) = t.split_backoff(
+            ink.zoom,
+            ink.source_marker,
+            ink.marker_scale,
+            ink.source_backoff_px,
+        );
+        ink.source_backoff_px = backoff;
+        self.junctions.insert(
+            t.group,
+            Junction {
+                width: joint,
+                backoff: excess,
+                color: ink.start_color,
+                plain: !ink.has_gradient && ink.halo.is_none() && ink.dash.is_none(),
+            },
+        );
+    }
+    pub fn join_leg(&self, item: &EdgePaintItem, ink: &mut crate::ResolvedEdgeInk<C>) {
+        if let Some(joint) = item
+            .trunk_group
+            .and_then(|g| self.junctions.get(&g).copied())
+        {
+            ink.width_px = joint.width;
+            ink.matching_junction = joint.plain && joint.color == ink.start_color;
+            ink.shared_leg = true;
+            ink.end_width_px = ink.width_at(1.);
+            ink.tapered = true;
+            ink.source_marker = EdgeMarkerKind::None;
+            ink.source_backoff_px = joint.backoff;
         }
     }
 }
 
+#[cfg(test)]
+use crate::{HandlePosition, NodeId};
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1277,17 +1437,31 @@ mod tests {
     fn wing_color_requires_consensus_and_width_is_independent_of_dimming() {
         let parent = NodeId::from_u64(1);
         let side = HandlePosition::Right;
-        let mut wings = ForkWingAccumulator::new();
-        wings.record(parent, side, 7, 4., true);
-        wings.record(parent, side, 7, 2., true);
-        assert_eq!(wings.resolve(parent, side, 9, 3.), (7, 2., true));
-        wings.record(parent, side, 8, 5., false);
-        wings.record(parent, side, 7, 3., true);
-        assert_eq!(wings.resolve(parent, side, 9, 3.), (9, 2., false));
+        let mut wings = TrunkStyleAccumulator::new();
+        let key = test_group(parent, side);
+        let mut record =
+            |color, width| wings.record(key, EdgeStyle::new().with_width(width), color, 2.);
+        record(7, 4.);
+        record(7, 2.);
+        assert_eq!(wings.base(key).color, Some(7));
+        wings.record(key, EdgeStyle::new(), 8, 5.);
+        wings.record(key, EdgeStyle::new(), 7, 3.);
+        assert_eq!(wings.base(key).color, None);
+        assert_eq!(wings.base(key).width, Some(2.));
         assert_eq!(
-            wings.resolve(parent, HandlePosition::Left, 9, 3.),
-            (9, 3., false)
+            wings.base(test_group(parent, HandlePosition::Left)).width,
+            None
         );
+    }
+    fn test_group(parent: NodeId, side: HandlePosition) -> TrunkGroupKey {
+        TrunkGroupKey {
+            parent,
+            side,
+            family: crate::TrunkFamily::ForkSpine,
+            source_port: None,
+            quantized_anchor: [0; 2],
+            geometry: [0; 5],
+        }
     }
 
     #[test]
@@ -1301,7 +1475,8 @@ mod tests {
             crossing_gaps: Default::default(),
             paint: Default::default(),
             generation: 0,
-            has_fork_trunk: false,
+            trunk_group: None,
+            trunk_taper_ratio: 0.,
             view_edge: crate::ViewEdgeId::Structural(child),
             source: NodeId::from_u64(3),
             target: child,
@@ -1324,11 +1499,11 @@ mod tests {
             target_marker_backoff_px: 0.,
             path: crate::EdgePathRef::Structural(child),
         };
-        let mut wings = ForkWingAccumulator::new();
-        wings.record_edge_item(&item, 1, 1.);
-        item.has_fork_trunk = true;
-        wings.record_edge_item(&item, 2, 2.);
-        assert_eq!(wings.resolve(parent, side, 3, 3.), (2, 2., true));
-        assert_eq!(wings.resolve(item.source, side, 3, 3.), (3, 3., false));
+        let mut wings = TrunkStyleAccumulator::new();
+        wings.record_edge_item(&item, EdgeStyle::new(), 1, 1.);
+        item.trunk_group = Some(test_group(parent, side));
+        wings.record_edge_item(&item, EdgeStyle::new(), 2, 2.);
+        assert_eq!(wings.base(test_group(parent, side)).color, Some(2));
+        assert_eq!(wings.base(test_group(item.source, side)).width, None);
     }
 }

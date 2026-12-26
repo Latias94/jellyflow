@@ -970,6 +970,13 @@ impl<C> EdgeStyle<C> {
 #[non_exhaustive]
 #[allow(clippy::large_enum_variant)]
 pub enum EdgeStyleTarget {
+    /// One paint-only group across resting and elevated branches.
+    SharedTrunk {
+        group: crate::TrunkGroupKey,
+        kind: crate::EdgeKind,
+        member_count: u32,
+        all_dimmed: bool,
+    },
     Edge {
         /// Stable identity for both authored edges and branch-derived connectors.
         view_edge: ViewEdgeId,
@@ -1001,6 +1008,14 @@ pub enum EdgeStyleTarget {
 }
 
 impl EdgeStyleTarget {
+    pub fn from_trunk(item: &crate::SharedTrunkPaintItem) -> Self {
+        Self::SharedTrunk {
+            group: item.group,
+            kind: item.kind,
+            member_count: item.member_count,
+            all_dimmed: item.all_dimmed,
+        }
+    }
     /// Builds a target from a planned edge paint item and active interaction presentation.
     #[must_use]
     pub fn from_edge_item(item: &EdgePaintItem, presentation: &InteractionPresentation) -> Self {
@@ -1062,7 +1077,7 @@ impl EdgeStyleTarget {
     #[must_use]
     pub const fn kind(&self) -> EdgeKind {
         match self {
-            Self::Edge { kind, .. } => *kind,
+            Self::Edge { kind, .. } | Self::SharedTrunk { kind, .. } => *kind,
             Self::SummaryBracket { .. } => EdgeKind::Structural,
             Self::ConnectionPreview(preview) => preview.kind,
         }

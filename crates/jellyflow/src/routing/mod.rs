@@ -14,11 +14,11 @@ pub use anchors::{
     EdgeEndpointPosition, EdgePosition, HandleBounds, handle_anchor_position,
     resolve_anchor_position, resolve_floating_anchor,
 };
-pub(crate) use dispatch::refill_route;
 pub use dispatch::{
     bezier_edge_path, mindmap_branch_edge_path, resolve_edge_path, resolve_edge_path_ex,
     straight_edge_path,
 };
+pub(crate) use dispatch::{organic_eligible, refill_organic, refill_route};
 #[cfg(test)]
 pub(crate) use flatten::flatten_for_queries;
 pub use flatten::{
@@ -27,7 +27,7 @@ pub use flatten::{
     flatten_commands, flatten_commands_into, flatten_edge_path, flattened_edge_distance,
 };
 pub(crate) use flatten::{QueryCurves, refill_flattened_into};
-pub use fork::{ForkSpineSegments, fork_spine_edge_path, fork_spine_segments};
+pub use fork::{ForkSpineSegments, SharedTrunkPart, fork_spine_edge_path, fork_spine_segments};
 pub(crate) use fork::{fork_endpoints_compatible, refill_fork};
 pub use markers::{
     MarkerFillMode, MarkerGeometry, MarkerMetrics, MarkerPose, MarkerShape, MarkerShapeOptions,
@@ -38,11 +38,11 @@ pub use markers::{
 pub use orthogonal::{orthogonal_edge_path, smoothstep_edge_path};
 pub use path::{
     EdgePath, EdgePathAnchor, EdgePathLabel, EdgePathSample, EdgePathSampleError, PathCommand,
-    polyline_edge_path, rounded_polyline_edge_path,
+    commands_conservative_bounds, polyline_edge_path, rounded_polyline_edge_path,
 };
 pub(crate) use path::{
-    PathLengths, command_endpoint, commands_conservative_bounds, commands_source_tangent,
-    commands_target_tangent, label_tangent, summary_brace, unit_tangent,
+    PathLengths, command_endpoint, commands_source_tangent, commands_target_tangent, label_tangent,
+    summary_brace, unit_tangent,
 };
 
 pub const DEFAULT_EDGE_INTERACTION_WIDTH: f32 = 18.0;

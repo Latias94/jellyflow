@@ -89,6 +89,10 @@ fn card_styles_respect_attachments_summaries_and_container_membership() {
 
 #[test]
 fn connector_cycles_from_inherited_route_and_both_walks_stop_on_cycles() {
+    assert_eq!(
+        MindmapTheme::organic_trunk_rainbow().skeleton.branch.route,
+        EdgeRoute::organic_trunk()
+    );
     let theme = MindmapTheme::structured_study();
     let underline = BranchConnectorStyle::new()
         .with_route(EdgeRoute::mindmap_branch())
@@ -97,13 +101,17 @@ fn connector_cycles_from_inherited_route_and_both_walks_stop_on_cycles() {
         .with_route(EdgeRoute::fork_spine())
         .with_attachment(BranchAttachment::SideCenter);
     let mut g = graph([card(1, 0, Auto), card(2, 1, Right), card(3, 2, Right)]);
+    let organic = BranchConnectorStyle::new()
+        .with_route(EdgeRoute::organic_trunk())
+        .with_attachment(BranchAttachment::SideCenter);
     for (inherited, first, second) in [(None, underline, fork), (Some(underline), fork, underline)]
     {
         g.nodes.get_mut(&id(1)).unwrap().branch_connector = inherited;
         for (current, next) in [
             (None, Some(first)),
             (Some(first), Some(second)),
-            (Some(second), None),
+            (Some(second), Some(organic)),
+            (Some(organic), None),
         ] {
             g.nodes.get_mut(&id(3)).unwrap().branch_connector = current;
             assert_eq!(theme.cycle_branch_connector_style(&g, id(3)), next);

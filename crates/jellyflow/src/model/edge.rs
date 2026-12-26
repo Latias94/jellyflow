@@ -312,6 +312,17 @@ pub enum EdgeRoute {
         #[serde(default)]
         underline: bool,
     },
+    /// A shared straight stem with a tangent-continuous cubic leg.
+    OrganicTrunk {
+        #[serde(default = "default_organic_stem_offset")]
+        stem_offset: f32,
+        #[serde(default = "default_organic_curvature")]
+        curvature: f32,
+        #[serde(default = "default_organic_min_tangent_run")]
+        min_tangent_run: f32,
+        #[serde(default)]
+        underline: bool,
+    },
     /// Piecewise polyline connecting source, optional waypoints, and target.
     Polyline {
         #[serde(default, skip_serializing_if = "is_zero_f32")]
@@ -323,6 +334,15 @@ fn is_zero_f32(value: &f32) -> bool {
     *value == 0.0
 }
 
+const fn default_organic_stem_offset() -> f32 {
+    24.
+}
+const fn default_organic_curvature() -> f32 {
+    0.48
+}
+const fn default_organic_min_tangent_run() -> f32 {
+    14.
+}
 const fn default_fork_spine_offset() -> f32 {
     EdgeRoute::DEFAULT_FORK_SPINE_OFFSET
 }
@@ -473,6 +493,15 @@ impl EdgeRoute {
     }
 
     #[must_use]
+    pub const fn organic_trunk() -> Self {
+        Self::OrganicTrunk {
+            stem_offset: default_organic_stem_offset(),
+            curvature: default_organic_curvature(),
+            min_tangent_run: default_organic_min_tangent_run(),
+            underline: false,
+        }
+    }
+    #[must_use]
     pub const fn mindmap_branch() -> Self {
         Self::MindmapBranch {
             curvature: Self::DEFAULT_MINDMAP_CURVATURE,
@@ -514,6 +543,7 @@ impl EdgeRoute {
             | Self::Orthogonal { center, .. }
             | Self::SmoothStep { center, .. } => center,
             Self::Straight
+            | Self::OrganicTrunk { .. }
             | Self::MindmapBranch { .. }
             | Self::ForkSpine { .. }
             | Self::Polyline { .. } => None,
@@ -543,6 +573,18 @@ impl EdgeRoute {
                 curvature.is_finite()
                     && curvature >= 0.0
                     && center.is_none_or(CanvasPoint::is_finite)
+            }
+            Self::OrganicTrunk {
+                stem_offset,
+                curvature,
+                min_tangent_run,
+                ..
+            } => {
+                stem_offset.is_finite()
+                    && stem_offset >= 0.
+                    && (0.0..=1.0).contains(&curvature)
+                    && min_tangent_run.is_finite()
+                    && min_tangent_run >= 0.
             }
             Self::MindmapBranch { curvature, .. } => {
                 curvature.is_finite() && (0.0..=1.0).contains(&curvature)

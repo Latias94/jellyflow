@@ -226,6 +226,9 @@ fn check_shared_stroke(nearest_x: f32, expected_width: f32) {
     let mut store = GraphStore::new(graph);
     for zoom in ZOOMS {
         let shapes = draw(&mut canvas(), &mut store, zoom, vec![], |edge| {
+            if matches!(edge, EdgeStyleTarget::SharedTrunk { .. }) {
+                return EdgeStyle::default();
+            }
             let EdgeStyleTarget::Edge { target, .. } = edge else {
                 panic!()
             };

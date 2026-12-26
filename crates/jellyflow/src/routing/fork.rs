@@ -17,11 +17,48 @@ pub(crate) fn fork_endpoints_compatible(
         && span.x * dir.x + span.y * dir.y > spine_offset + 1e-3
 }
 
+/// Paint-only contribution of one branch before sibling aggregation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SharedTrunkPart {
+    ForkStemAndSpine {
+        stem: Option<(CanvasPoint, CanvasPoint)>,
+        junction: CanvasPoint,
+        spine_end: Option<CanvasPoint>,
+    },
+    OrganicStem {
+        start: CanvasPoint,
+        junction: CanvasPoint,
+        stem_offset: f32,
+    },
+    OutlineRail {
+        top: CanvasPoint,
+        bottom: CanvasPoint,
+    },
+}
+impl SharedTrunkPart {
+    pub(crate) fn bounds(self) -> Option<crate::CanvasRect> {
+        let (a, b) = match self {
+            Self::ForkStemAndSpine {
+                stem,
+                junction,
+                spine_end,
+            } => (
+                stem.map_or(junction, |s| s.0),
+                spine_end.unwrap_or(junction),
+            ),
+            Self::OrganicStem {
+                start, junction, ..
+            } => (start, junction),
+            Self::OutlineRail { top, bottom } => (top, bottom),
+        };
+        crate::CanvasRect::from_points(a, b)
+    }
+}
 /// The shared parent stem and the independently interactive child path.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ForkSpineSegments {
-    pub trunk_segment: Option<(CanvasPoint, CanvasPoint)>,
+    pub trunk_segment: Option<SharedTrunkPart>,
     pub branch_path: EdgePath,
 }
 
@@ -71,7 +108,11 @@ fn fork_into(
     branch_path.label = polyline_midpoint_label(&points)?;
     super::path::rounded_path_into(&points, border_radius, &mut branch_path.commands)?;
     branch_path.is_finite().then_some(ForkSpineSegments {
-        trunk_segment: (source.point != junction).then_some((source.point, junction)),
+        trunk_segment: (source.point != junction).then_some(SharedTrunkPart::ForkStemAndSpine {
+            stem: Some((source.point, junction)),
+            junction,
+            spine_end: None,
+        }),
         branch_path,
     })
 }
@@ -87,7 +128,7 @@ pub(crate) fn refill_fork(
     path: EdgePath,
 ) -> Option<ForkSpineSegments> {
     let mut split = fork_into(source, target, offset, radius, path)?;
-    let junction = split.trunk_segment.map_or(source.point, |(_, end)| end);
+    let junction = translate_checked(source.point, handle_dir(source.position), offset)?;
     let path = &mut split.branch_path;
     if let Some(&PathCommand::LineTo(end)) = path.commands.get(1) {
         let along_spine = match source.position {
@@ -101,7 +142,13 @@ pub(crate) fn refill_fork(
             path.commands[0] = PathCommand::MoveTo(end);
             path.label = edge_center_label(end, target.point)?;
             // A zero offset still needs a junction for the paint-only spine.
-            split.trunk_segment = Some((source.point, junction));
+            if end != junction {
+                split.trunk_segment = Some(SharedTrunkPart::ForkStemAndSpine {
+                    stem: (junction != source.point).then_some((source.point, junction)),
+                    junction,
+                    spine_end: Some(end),
+                });
+            }
         }
     }
     Some(split)
@@ -119,7 +166,11 @@ pub fn fork_spine_edge_path(
         trunk_segment,
         mut branch_path,
     } = fork_spine_segments(source, target, spine_offset, border_radius)?;
-    if let Some((start, junction)) = trunk_segment {
+    if let Some(SharedTrunkPart::ForkStemAndSpine {
+        stem: Some((start, junction)),
+        ..
+    }) = trunk_segment
+    {
         branch_path.commands[0] = PathCommand::LineTo(junction);
         branch_path.commands.insert(0, PathCommand::MoveTo(start));
     }

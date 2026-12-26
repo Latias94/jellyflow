@@ -324,7 +324,7 @@ pub struct CachedEdgeRoute {
     pub(crate) derived: bool,
     pub bounds: CanvasRect,
     pub interaction_width: f32,
-    pub trunk_segment: Option<(CanvasPoint, CanvasPoint)>,
+    pub trunk_segment: Option<crate::SharedTrunkPart>,
 }
 
 impl CachedEdgeRoute {

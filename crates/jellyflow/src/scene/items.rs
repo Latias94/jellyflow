@@ -243,6 +243,7 @@ pub struct ReconnectKnobItem {
     pub edge: EdgeId,
     pub endpoint: EdgeEndpoint,
     pub screen_pos: ViewPoint,
+    pub(crate) group: Option<TrunkGroupKey>,
 }
 
 /// Phase A. Compute before mounting nodes and screen-space elements.
@@ -379,7 +380,8 @@ pub enum EdgePathRef {
 #[non_exhaustive]
 pub struct EdgePaintItem {
     pub(crate) generation: u64,
-    pub has_fork_trunk: bool,
+    pub trunk_group: Option<TrunkGroupKey>,
+    pub trunk_taper_ratio: f32,
     pub view_edge: crate::ViewEdgeId,
     pub source: NodeId,
     pub target: NodeId,
@@ -427,11 +429,43 @@ impl EdgePaintItem {
 /// Paint once behind the interactive branches. A trunk is never a hit or cut target.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
-pub struct ForkTrunkPaintItem {
+pub struct SharedTrunkPaintItem {
+    pub group: TrunkGroupKey,
+    pub geometry: TrunkGeometryKind,
+    pub kind: EdgeKind,
+    pub stem_taper_ratio: f32,
+    pub source_marker: EdgeMarkerKind,
+    pub source_marker_backoff_px: f32,
+    pub member_count: u32,
+    pub all_dimmed: bool,
+    pub all_simplified: bool,
+    pub(crate) stem_length: f32,
+    pub hide_markers: bool,
+    pub lod_opacity: f32,
+    pub(super) generation: u64,
+    pub(super) commands: ArenaSpan,
+    pub(super) crossing_gaps: ArenaSpan,
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TrunkGeometryKind {
+    OrthogonalFork { junction: CanvasPoint },
+    ContinuousPath,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TrunkFamily {
+    ForkSpine,
+    OrganicTrunk,
+    OutlineRail,
+}
+/// Quantization is only a bucket hint. Confirm exact geometry even within one bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TrunkGroupKey {
     pub parent: NodeId,
     pub side: HandlePosition,
-    pub start: CanvasPoint,
-    pub end: CanvasPoint,
+    pub family: TrunkFamily,
+    pub source_port: Option<crate::PortId>,
+    pub quantized_anchor: [i64; 2],
+    pub(crate) geometry: [u32; 5],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -499,7 +533,9 @@ pub struct EdgePaintPlan {
     pub(super) bracket_commands: Vec<crate::PathCommand>,
 
     pub summary_brackets: Vec<SummaryBracketPaintItem>,
-    pub fork_trunks: Vec<ForkTrunkPaintItem>,
+    pub shared_trunks: Vec<SharedTrunkPaintItem>,
+    pub(super) trunk_commands: Vec<crate::PathCommand>,
+    pub(super) trunk_crossings: Vec<EdgeCrossingGap>,
     pub resting_edges: Vec<EdgePaintItem>,
     pub elevated_edges: Vec<EdgePaintItem>,
 }
@@ -531,7 +567,20 @@ impl PartialEq for EdgePaintPlan {
                 .iter()
                 .map(normalize)
                 .eq(other.elevated_edges.iter().map(normalize))
-            && self.fork_trunks == other.fork_trunks
+            && self
+                .shared_trunks
+                .iter()
+                .copied()
+                .map(|mut t| {
+                    t.generation = 0;
+                    t
+                })
+                .eq(other.shared_trunks.iter().copied().map(|mut t| {
+                    t.generation = 0;
+                    t
+                }))
+            && self.trunk_commands == other.trunk_commands
+            && self.trunk_crossings == other.trunk_crossings
             && self
                 .summary_brackets
                 .iter()
@@ -545,6 +594,20 @@ impl PartialEq for EdgePaintPlan {
     }
 }
 impl EdgePaintPlan {
+    pub fn trunk_commands(&self, item: &SharedTrunkPaintItem) -> Option<&[crate::PathCommand]> {
+        if item.generation != self.generation {
+            return None;
+        }
+        item.commands.get(&self.trunk_commands)
+    }
+    pub fn trunk_crossing_gaps(&self, item: &SharedTrunkPaintItem) -> &[EdgeCrossingGap] {
+        if item.generation != self.generation {
+            return &[];
+        }
+        item.crossing_gaps
+            .get(&self.trunk_crossings)
+            .unwrap_or_default()
+    }
     pub fn bracket_path<'a>(
         &'a self,
         item: &'a SummaryBracketPaintItem,
@@ -595,6 +658,9 @@ impl EdgePaintPlan {
             + self.dynamic_query_segments.capacity()
             + self.crossing_gaps.capacity()
             + self.bracket_commands.capacity()
+            + self.trunk_commands.capacity()
+            + self.trunk_crossings.capacity()
+            + self.shared_trunks.capacity()
             + self.resting_edges.capacity()
             + self.elevated_edges.capacity()
     }
@@ -716,7 +782,9 @@ impl EdgePaintPlan {
         self.summary_brackets.clear();
         self.resting_edges.clear();
         self.elevated_edges.clear();
-        self.fork_trunks.clear();
+        self.shared_trunks.clear();
+        self.trunk_commands.clear();
+        self.trunk_crossings.clear();
     }
 }
 /// Why a previously painted item is leaving the live scene.
@@ -773,6 +841,35 @@ pub struct ExitingEdgeItem {
     pub root_branch: Option<NodeId>,
 }
 
+/// A fork has at most a stem and two rays. Inline storage keeps the snapshot
+/// independent of the live arena without allocating a path per group.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExitingTrunkItem {
+    pub trunk: SharedTrunkPaintItem,
+    pub reason: ExitGhostReason,
+    pub opacity: f32,
+    pub(crate) commands: [crate::PathCommand; 6],
+    pub(crate) len: usize,
+}
+impl ExitingTrunkItem {
+    pub(crate) fn capture(plan: &EdgePaintPlan, trunk: SharedTrunkPaintItem) -> Self {
+        let src = plan
+            .trunk_commands(&trunk)
+            .expect("current trunk generation");
+        let mut commands = [crate::PathCommand::MoveTo(CanvasPoint::default()); 6];
+        commands[..src.len()].copy_from_slice(src);
+        Self {
+            trunk,
+            commands,
+            len: src.len(),
+            opacity: 1.,
+            reason: ExitGhostReason::Deleted,
+        }
+    }
+    pub fn commands(&self) -> &[crate::PathCommand] {
+        &self.commands[..self.len]
+    }
+}
 /// A screen-space interruption centered on the lower route's normalized arc length.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]

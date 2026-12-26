@@ -279,8 +279,16 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
     view.sync_graph(&graph);
     let presentation = InteractionPresentation::default();
     let mut plan = view.build_edge_paint_plan(&graph, ViewSize::new(400., 300.), &presentation);
-    assert_eq!(plan.fork_trunks.len(), 3);
-    let joint = plan.fork_trunks[0].end;
+    assert_eq!(plan.shared_trunks.len(), 1);
+    assert_eq!(
+        plan.trunk_commands(&plan.shared_trunks[0]).unwrap().len(),
+        6
+    );
+    let jellyflow::TrunkGeometryKind::OrthogonalFork { junction: joint } =
+        plan.shared_trunks[0].geometry
+    else {
+        panic!()
+    };
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(400., 300.));
     let mut painter = EdgePainter {
         batch: &mut EdgeBatch::default(),
@@ -302,6 +310,7 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
         (false, false, 0.5),
         (true, true, 0.),
     ] {
+        plan.shared_trunks[0].all_dimmed = all_dim;
         painter.appearance.chrome.dimmed_edge_opacity = opacity;
         for item in &mut plan.resting_edges {
             item.emphasis_dim = f32::from(all_dim || item.target == upper);
@@ -314,6 +323,10 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
         let mut render = |_: &mut egui::Ui, _: &Graph, _: &mut crate::NodeRenderContext<'_>| {};
         let mut callbacks = FlowCanvasCallbacks::new(&mut render);
         let mut resolve = |_: &Graph, target| {
+            if matches!(target, EdgeStyleTarget::SharedTrunk { .. }) {
+                // Test the solid tee independently of the animated dashed child legs.
+                return EdgeStyle::default().with_animated(false);
+            }
             let first = matches!(target, EdgeStyleTarget::Edge {target, ..} if target == upper);
             let color = if mixed && first { Color32::RED } else { blue };
             EdgeStyle::default()
@@ -381,8 +394,7 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
 
     // Projection and clipping can round both endpoints onto the same pixel.
     plan.resting_edges.clear();
-    plan.fork_trunks.truncate(1);
-    plan.fork_trunks[0].end = plan.fork_trunks[0].start;
+    painter.projection.rect.min = pos2(1e12, 1e12);
     let mut render = |_: &mut egui::Ui, _: &Graph, _: &mut crate::NodeRenderContext<'_>| {};
     let mut callbacks = FlowCanvasCallbacks::new(&mut render);
     let (shapes, _) = painter.edges(

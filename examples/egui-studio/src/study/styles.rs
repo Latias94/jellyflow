@@ -218,6 +218,7 @@ pub(super) fn edge_style(
     let index = |branch: Option<NodeId>| branch.and_then(|id| cache.borrow_mut().index(store, id));
     let style = EdgeStyle::default();
     match target {
+        EdgeStyleTarget::SharedTrunk { .. } => style.with_color(color(theme.palette.neutral_trunk)),
         EdgeStyleTarget::Edge {
             root_branch,
             branch_depth,

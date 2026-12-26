@@ -42,6 +42,7 @@ impl CanvasView {
             policy,
             options,
             &mut plan,
+            crate::SceneSettings::default().handle_hit_radius_px,
             true,
             Some(&live.edges),
             &offscreen_labels,

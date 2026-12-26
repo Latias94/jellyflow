@@ -206,9 +206,12 @@ fn edge_visible<S: GraphSource + ?Sized>(view: &CanvasView, source: &S, edge: Vi
 }
 
 #[derive(Clone, Debug)]
+// Inline geometry avoids a heap allocation for each disappearing group.
+#[allow(clippy::large_enum_variant)]
 enum Ghost {
     Node(ExitingNodeItem),
     Edge(ExitingEdgeItem),
+    Trunk(crate::ExitingTrunkItem),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -228,6 +231,7 @@ struct PaintedEdge {
 
 #[derive(Debug, Clone, Copy)]
 struct PaintedEdgeDescriptor {
+    group: Option<crate::TrunkGroupKey>,
     view_edge: ViewEdgeId,
     kind: crate::EdgeKind,
     branch_depth: u16,
@@ -242,6 +246,9 @@ pub(super) struct ExitingScene {
     policy: ExitGhostPolicy,
     nodes: Vec<PaintedNode>,
     edges: Vec<PaintedEdgeDescriptor>,
+    trunks: Vec<crate::ExitingTrunkItem>,
+    pending_trunks: Vec<crate::ExitingTrunkItem>,
+    survivors: FxHashSet<crate::TrunkGroupKey>,
     routes: Vec<crate::view::RetainedRoute>,
     generation: u64,
     commands: Option<std::sync::Arc<Vec<crate::PathCommand>>>,
@@ -267,18 +274,21 @@ impl ExitingScene {
 
     pub(super) fn clear_ghosts(&mut self) {
         self.ghosts.clear();
+        self.pending_trunks.clear();
     }
 
     pub(super) fn active(&self) -> bool {
-        !self.ghosts.is_empty()
+        !self.ghosts.is_empty() || !self.pending_trunks.is_empty()
     }
 
     pub(super) fn configure(&mut self, policy: ExitGhostPolicy) {
         self.policy = policy;
         self.ghost_commands.truncate(policy.max_ghosts);
         if !self.enabled() {
-            self.ghosts.clear();
+            self.clear_ghosts();
             self.edges.clear();
+            self.trunks.clear();
+            self.survivors.clear();
             self.routes.clear();
             self.commands = None;
             self.spare = None;
@@ -301,6 +311,10 @@ impl ExitingScene {
         }
         let step = dt / self.policy.duration_secs;
         let scale = self.policy.scale_target;
+        self.pending_trunks.retain_mut(|t| {
+            t.opacity = (t.opacity - step).max(0.);
+            t.opacity > 0.
+        });
         self.ghosts.retain_mut(|ghost| match ghost {
             Ghost::Node(node) => {
                 node.opacity = (node.opacity - step).max(0.0);
@@ -309,6 +323,10 @@ impl ExitingScene {
                         1.0 - (1.0 - scale.clamp(0.0, 1.0)) * (1.0 - node.opacity * node.opacity);
                 }
                 node.opacity > 0.0
+            }
+            Ghost::Trunk(t) => {
+                t.opacity = (t.opacity - step).max(0.);
+                t.opacity > 0.
             }
             Ghost::Edge(edge) => {
                 edge.opacity = (edge.opacity - step).max(0.0);
@@ -332,6 +350,10 @@ impl ExitingScene {
                         });
                     }
                 }
+                Ghost::Trunk(t) => frame.exiting_trunks.push(crate::ExitingTrunkItem {
+                    opacity: t.opacity * t.opacity,
+                    ..*t
+                }),
                 Ghost::Edge(edge) => frame.exiting_edges.push(ExitingEdgeItem {
                     opacity: edge.opacity * edge.opacity,
                     path: edge.path.clone(),
@@ -563,6 +585,31 @@ impl CanvasEngine {
                 });
             }
         }
+        self.exiting.trunks.clear();
+        if keep_paths {
+            self.exiting.trunks.extend(
+                frame
+                    .edge_plan
+                    .shared_trunks
+                    .iter()
+                    .map(|&t| crate::ExitingTrunkItem::capture(&frame.edge_plan, t)),
+            );
+            let groups = &frame.edge_plan;
+            let exits = &mut self.exiting;
+            exits.ghosts.retain(
+                |g| !matches!(g, Ghost::Trunk(t) if groups.trunk_index(t.trunk.group).is_some()),
+            );
+            // Replacement edges get their group identity only after routing the new
+            // frame. A canceled fade must never evict another ghost from the FIFO.
+            for t in exits.pending_trunks.drain(..) {
+                if groups.trunk_index(t.trunk.group).is_none() {
+                    if exits.ghosts.len() == exits.policy.max_ghosts {
+                        exits.ghosts.pop_front();
+                    }
+                    exits.ghosts.push_back(Ghost::Trunk(t));
+                }
+            }
+        }
         self.exiting.edges.clear();
         self.exiting.routes.clear();
         self.exiting.commands = None;
@@ -610,6 +657,7 @@ impl CanvasEngine {
                     }),
                 };
                 self.exiting.edges.push(PaintedEdgeDescriptor {
+                    group: edge.trunk_group,
                     view_edge: edge.view_edge,
                     kind: edge.kind,
                     branch_depth: edge.branch_depth,
@@ -787,9 +835,28 @@ impl CanvasEngine {
                 }
             }
             before.0[first_edge..].reverse();
+            let survivors = &mut self.exiting.survivors;
+            survivors.clear();
+            survivors.extend(
+                self.exiting
+                    .edges
+                    .iter()
+                    .filter(|e| live_edge(e.view_edge))
+                    .filter_map(|e| e.group),
+            );
+            self.exiting.trunks.retain(|t| {
+                if survivors.contains(&t.trunk.group) {
+                    return true;
+                }
+                self.exiting
+                    .pending_trunks
+                    .push(crate::ExitingTrunkItem { reason, ..*t });
+                false
+            });
         }
         self.exiting.edges.retain(|edge| live_edge(edge.view_edge));
         self.exiting.ghosts.retain(|ghost| match ghost {
+            Ghost::Trunk(_) => true,
             Ghost::Edge(edge) => !live_edge(edge.view_edge),
             Ghost::Node(node) => {
                 if !visible(node.id) {
@@ -816,6 +883,7 @@ impl CanvasEngine {
         for ghost in before.0 {
             let lost = match &ghost {
                 Ghost::Node(n) => !visible(n.id),
+                Ghost::Trunk(_) => true,
                 Ghost::Edge(e) => !live_edge(e.view_edge),
             };
             if lost {

@@ -386,7 +386,7 @@ fn connector_shortcut_changes_only_the_selected_subtree_and_undoes_once() {
         .unwrap();
     studio.scene.set_preset(Preset::Balanced);
     studio.step(vec![]);
-    for step in 0..3 {
+    for step in 0..4 {
         studio.scene.store.clear_history();
         let before = studio.scene.store.graph().clone();
         let mut release = key(Key::C, Modifiers::SHIFT);
@@ -405,7 +405,7 @@ fn connector_shortcut_changes_only_the_selected_subtree_and_undoes_once() {
                 .unwrap()
                 .trunk_segment
                 .is_some(),
-            step == 0
+            step == 0 || step == 2
         );
         assert!(view.structural_route(LEFT).unwrap().trunk_segment.is_none());
         match step {
@@ -418,6 +418,7 @@ fn connector_shortcut_changes_only_the_selected_subtree_and_undoes_once() {
                     Some(jellyflow::BranchAttachment::bottom_underline(1))
                 );
             }
+            2 => assert_eq!(style.unwrap().route, Some(EdgeRoute::organic_trunk())),
             _ => assert_eq!(style, None),
         }
         studio.undo_exactly_once(&before);

@@ -790,6 +790,7 @@ fn summary_bracket_and_mixed_fork_use_independent_styles(cx: &mut TestAppContext
                     .with_halo(jellyflow_gpui_kit::EdgeHalo::new(ink).with_width(2.))
                     .with_target_marker(EdgeMarkerKind::Circle)
             }
+            EdgeStyleTarget::SharedTrunk { .. } => EdgeStyle::default(),
             EdgeStyleTarget::Edge { target, .. } if target == fork => EdgeStyle::default()
                 .with_color(gpui::hsla(0.3, 0.8, 0.5, 1.))
                 .with_width(5.),
@@ -807,11 +808,15 @@ fn summary_bracket_and_mixed_fork_use_independent_styles(cx: &mut TestAppContext
             c.viewport_size(),
             &c.current_presentation(cx),
         );
-        assert_eq!(plan.fork_trunks.len(), 2);
+        assert_eq!(plan.shared_trunks.len(), 1);
+        assert_eq!(
+            plan.trunk_commands(&plan.shared_trunks[0]).unwrap().len(),
+            4
+        );
         assert_eq!(plan.resting_edges.len(), 2);
         for item in &plan.resting_edges {
-            assert_eq!(item.source_side, plan.fork_trunks[0].side);
-            assert_eq!(item.has_fork_trunk, item.target == fork);
+            assert_eq!(item.source_side, plan.shared_trunks[0].group.side);
+            assert_eq!(item.trunk_group.is_some(), item.target == fork);
         }
     });
     // GPUI can split the circular marker into several quads with the same bounds.
@@ -873,6 +878,9 @@ fn derived_fork_styles_and_hits_need_no_authored_edge(cx: &mut TestAppContext) {
             panic!("derived branch has no authored action")
         }))
         .with_edge_style_resolver(edge_style_resolver(move |_, target, _| {
+            if matches!(target, EdgeStyleTarget::SharedTrunk { .. }) {
+                return EdgeStyle::default();
+            }
             assert!(target.is_derived_structural());
             assert_eq!(target.authored_edge(), None);
             let EdgeStyleTarget::Edge {
@@ -916,13 +924,14 @@ fn derived_fork_styles_and_hits_need_no_authored_edge(cx: &mut TestAppContext) {
             &c.current_presentation(cx),
         );
         // Each parent emits its horizontal stem plus vertical spine segment as deduplicated trunks.
-        assert_eq!(plan.fork_trunks.len(), 4);
+        assert_eq!(plan.shared_trunks.len(), 2);
         for parent in [root, a] {
             assert_eq!(
-                plan.fork_trunks
+                plan.shared_trunks
                     .iter()
-                    .filter(|t| t.parent == parent)
-                    .count(),
+                    .filter(|t| t.group.parent == parent)
+                    .map(|t| plan.trunk_commands(t).unwrap().len() / 2)
+                    .sum::<usize>(),
                 2
             );
         }

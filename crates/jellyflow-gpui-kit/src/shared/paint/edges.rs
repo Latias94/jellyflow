@@ -1,134 +1,59 @@
-use super::{Wire, edge_ink_palette, opacity};
-use crate::backend::{Bounds, Hsla, PathBuilder, Pixels, Window};
-use crate::{CanvasAppearance, EdgeStyle, StrokeCap};
+use super::{Wire, edge_ink_palette};
+use crate::backend::{Bounds, Hsla, Pixels, Window};
+use crate::{CanvasAppearance, EdgeStyle};
 use jellyflow::{
-    CanvasView, EdgeCrossingGap, EdgeInkInput, EdgeKind, EdgePaintItem, EdgePaintPlan,
-    EdgeVisualOptions, ForkTrunkPaintItem, ForkWingAccumulator, InteractionPresentation,
-    MAX_VISIBLE_DASHES, RibbonScratch, ViewEdgeId, ViewPoint, ViewRect, ViewportTransform,
-    resolve_edge_visual_spec, ribbon_outline_polygon_into,
-    stroke::ribbon::solve_ribbon_sections_with_scratch, walk_visible_stroke_runs,
+    CanvasView, EdgeCrossingGap, EdgeInkInput, EdgePaintPlan, InteractionPresentation, ViewEdgeId,
+    ViewRect,
 };
-use rustc_hash::FxHashMap;
+#[cfg(test)]
+use jellyflow::{EdgeKind, EdgeVisualOptions, ViewportTransform, resolve_edge_visual_spec};
 
-use super::stroke::{add_outline, ribbon_builder, screen_length, stroke_clip};
-
-pub(super) fn paint_fork_trunks(
+fn aggregate(
+    groups: &mut jellyflow::TrunkStyleAccumulator<Hsla>,
     plan: &EdgePaintPlan,
     appearance: &CanvasAppearance,
-    zoom: f32,
-    style: impl Fn(usize, &EdgePaintItem) -> EdgeStyle,
-    mut paint: impl FnMut(&[ForkTrunkPaintItem], Hsla, f32),
+    style: impl Fn(usize, &jellyflow::EdgePaintItem) -> EdgeStyle,
 ) {
-    if plan.fork_trunks.is_empty() {
-        return;
-    }
+    groups.clear();
     let palette = edge_ink_palette(&appearance.theme);
-    // A wing can span both paint layers. Resolve its base stroke before hover and cut feedback.
-    let mut wings = ForkWingAccumulator::new();
-    for (index, item) in plan
+    for (i, item) in plan
         .resting_edges
         .iter()
         .chain(&plan.elevated_edges)
         .enumerate()
     {
-        if !item.has_fork_trunk {
-            continue;
-        }
-        let style = style(index, item);
-        let mut color = style
-            .color
-            .unwrap_or_else(|| palette.base_color(item.kind, item.proxied));
-        color.a =
-            opacity(color.a) * opacity(style.opacity.unwrap_or(1.0)) * opacity(item.lod_opacity);
-        let base_width = style
-            .width
-            .filter(|w| w.is_finite() && *w > 0.0)
-            .unwrap_or(appearance.edge_stroke_width);
-        let Some(spec) =
-            resolve_edge_visual_spec(EdgeVisualOptions::new(item.kind, zoom, base_width))
-        else {
-            continue;
-        };
-        let width = spec.resting_width_px;
-        wings.record_edge_item(item, color, width);
-    }
-    // Composite overlapping caps once per wing, in first appearance order.
-    let mut groups = Vec::<Vec<ForkTrunkPaintItem>>::new();
-    let mut indices = FxHashMap::default();
-    for trunk in &plan.fork_trunks {
-        let index = *indices
-            .entry((trunk.parent, trunk.side))
-            .or_insert_with(|| {
-                groups.push(Vec::new());
-                groups.len() - 1
-            });
-        groups[index].push(*trunk);
-    }
-    for group in groups {
-        let (mut color, width, dimmed) = wings.resolve(
-            group[0].parent,
-            group[0].side,
-            appearance.theme.edge_structural,
-            resolve_edge_visual_spec(EdgeVisualOptions::new(
-                EdgeKind::Structural,
-                zoom,
+        if item.trunk_group.is_some() {
+            groups.record_edge_item(
+                item,
+                style(i, item),
+                palette.base_color(item.kind, item.proxied),
                 appearance.edge_stroke_width,
-            ))
-            .map_or(0.0, |spec| spec.resting_width_px),
-        );
-        if dimmed {
-            color.a *= opacity(appearance.chrome.dimmed_edge_opacity);
+            );
         }
-        paint(&group, color, width);
     }
 }
-
-pub(super) fn fork_path(
-    trunks: &[ForkTrunkPaintItem],
-    bounds: Bounds<Pixels>,
-    viewport: ViewportTransform,
-    width: f32,
-    scratch: &mut RibbonScratch,
-    outline: &mut Vec<ViewPoint>,
-) -> PathBuilder {
-    let mut builder = ribbon_builder();
-    let clip = stroke_clip(bounds, width);
-    for trunk in trunks {
-        let (Some(a), Some(b)) = (
-            viewport.screen_point_for_canvas(trunk.start),
-            viewport.screen_point_for_canvas(trunk.end),
-        ) else {
-            continue;
-        };
-        let length = screen_length(a, b);
-        walk_visible_stroke_runs(
-            &[(a, b, length)],
-            0.0..length,
-            clip,
-            &[],
-            None,
-            0.,
-            MAX_VISIBLE_DASHES,
-            |run| {
-                solve_ribbon_sections_with_scratch(
-                    run,
-                    StrokeCap::Round,
-                    |_| width * 0.5,
-                    |sections| {
-                        ribbon_outline_polygon_into(sections, outline);
-                        add_outline(&mut builder, bounds.origin, outline);
-                    },
-                    scratch,
-                );
-            },
-        );
+#[cfg(test)]
+pub(super) fn paint_fork_trunks(
+    plan: &EdgePaintPlan,
+    appearance: &CanvasAppearance,
+    zoom: f32,
+    style: impl Fn(usize, &jellyflow::EdgePaintItem) -> EdgeStyle,
+    mut paint: impl FnMut(&[jellyflow::SharedTrunkPaintItem], Hsla, f32),
+) {
+    let mut groups = Default::default();
+    aggregate(&mut groups, plan, appearance, style);
+    for t in &plan.shared_trunks {
+        let input = groups
+            .resolve(t, EdgeStyle::default(), zoom, appearance.edge_stroke_width)
+            .with_dimmed_edge_opacity(appearance.chrome.dimmed_edge_opacity);
+        let mut wire = Wire::resolve(input, &edge_ink_palette(&appearance.theme)).unwrap();
+        groups.finish_stem(t, &mut wire.0);
+        paint(std::slice::from_ref(t), wire.0.start_color, wire.0.width_px);
     }
-    builder
 }
-
 #[derive(Default)]
 pub(in crate::shared) struct ResolvedEdgeStyles {
-    // Resting edges, elevated edges, then brackets. Empty without a resolver.
+    // Resting edges, elevated edges, brackets, then shared trunks. Empty without a resolver.
     pub items: Vec<EdgeStyle>,
     pub preview: Option<EdgeStyle>,
 }
@@ -137,6 +62,7 @@ pub(in crate::shared) struct EdgePaintContext<'a> {
     pub bounds: Bounds<Pixels>,
     pub view: &'a CanvasView,
     pub plan: &'a EdgePaintPlan,
+    pub exiting_trunks: &'a [jellyflow::ExitingTrunkItem],
     pub exiting: &'a [jellyflow::ExitingEdgeItem],
     pub presentation: &'a InteractionPresentation,
     pub appearance: &'a CanvasAppearance,
@@ -147,6 +73,19 @@ pub(in crate::shared) struct EdgePaintContext<'a> {
     pub reduce_motion: bool,
 }
 
+pub(super) fn adjacent_legs(plan: &EdgePaintPlan, index: usize) -> &[jellyflow::EdgePaintItem] {
+    if index + 1 != plan.shared_trunks.len() {
+        return &[];
+    }
+    let group = plan.shared_trunks[index].group;
+    let len = plan
+        .resting_edges
+        .iter()
+        .take_while(|e| e.trunk_group == Some(group))
+        .count();
+    &plan.resting_edges[..len]
+}
+
 /// Paints Phase B edges and brackets. Returns whether visible ink requests another animation frame.
 pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut Window) -> bool {
     let EdgePaintContext {
@@ -154,6 +93,7 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
         view,
         plan,
         exiting,
+        exiting_trunks,
         presentation,
         appearance,
         resolved_styles,
@@ -178,6 +118,25 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
 
     let palette = edge_ink_palette(&appearance.theme);
     let dim_opacity = appearance.chrome.dimmed_edge_opacity;
+    let mut groups = std::mem::take(&mut scratch.groups);
+    groups.retain_exits(exiting_trunks);
+    for ghost in exiting_trunks {
+        let input = groups
+            .exiting_input(ghost, viewport.zoom, appearance.edge_stroke_width)
+            .with_dimmed_edge_opacity(dim_opacity);
+        if let Some(mut wire) = Wire::resolve(input, &palette) {
+            groups.finish_stem(&ghost.trunk, &mut wire.0);
+            wire.0.tapered = true;
+            wire.paint_commands(
+                bounds,
+                viewport,
+                ghost.commands(),
+                (&[], &[]),
+                scratch,
+                window,
+            );
+        }
+    }
     for edge in exiting {
         let input =
             EdgeInkInput::from_exiting_edge(edge, viewport.zoom, appearance.edge_stroke_width)
@@ -193,36 +152,100 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
             );
         }
     }
-    paint_fork_trunks(
-        plan,
-        appearance,
-        viewport.zoom,
-        |index, _| style_at(index),
-        |trunks, color, width| {
-            if let Ok(path) = fork_path(
-                trunks,
+
+    aggregate(&mut groups, plan, appearance, |i, _| style_at(i));
+    let trunk_start =
+        plan.resting_edges.len() + plan.elevated_edges.len() + plan.summary_brackets.len();
+    // Only the last trunk and a contiguous prefix of the resting layer are
+    // adjacent in painter order. Never lift a leg over intervening ink.
+    let mut batched = 0;
+    for (i, t) in plan.shared_trunks.iter().enumerate() {
+        let adjacent = adjacent_legs(plan, i);
+        let input = groups
+            .resolve(
+                t,
+                style_at(trunk_start + i),
+                viewport.zoom,
+                appearance.edge_stroke_width,
+            )
+            .with_dimmed_edge_opacity(dim_opacity)
+            .with_motion(reduce_motion, f64::from(edge_anim_phase));
+        if let Some(mut wire) = Wire::resolve(input, &palette)
+            && let Some(commands) = plan.trunk_commands(t)
+        {
+            groups.finish_stem(t, &mut wire.0);
+            // Submit every arm to the same nonzero fill, including translucent tees.
+            wire.0.tapered = true;
+            if wire.0.start_color.a < 1. && !wire.0.has_gradient && !adjacent.is_empty() {
+                scratch.composite = Some(super::stroke::ribbon_builder());
+            }
+            any_animated |= wire.paint_commands(
                 bounds,
                 viewport,
-                width,
-                &mut scratch.ribbon,
-                &mut scratch.outline,
-            )
-            .build()
-            {
-                window.paint_path(path, color);
+                commands,
+                (&[], plan.trunk_crossing_gaps(t)),
+                scratch,
+                window,
+            ) && wire.0.moving;
+            if scratch.composite.is_some() {
+                for (index, item) in adjacent.iter().enumerate() {
+                    let input = EdgeInkInput::from_edge_item(
+                        item,
+                        presentation,
+                        style_at(index),
+                        viewport.zoom,
+                        appearance.edge_stroke_width,
+                    )
+                    .with_dimmed_edge_opacity(dim_opacity)
+                    .with_motion(reduce_motion, f64::from(edge_anim_phase));
+                    let Some(mut leg) = Wire::resolve(input, &palette) else {
+                        break;
+                    };
+                    if leg.0.start_color != wire.0.start_color
+                        || leg.0.has_gradient
+                        || leg.0.halo.is_some()
+                    {
+                        break;
+                    }
+                    let Some(path) = plan.path(item, view) else {
+                        break;
+                    };
+                    groups.join_leg(item, &mut leg.0);
+                    let labels = item
+                        .authored_edge()
+                        .map_or(&[][..], |id| label_rects.knockouts_for_edge(id));
+                    any_animated |= leg.paint(
+                        bounds,
+                        viewport,
+                        path,
+                        (labels, plan.crossing_gaps(item)),
+                        scratch,
+                        window,
+                    ) && leg.0.moving;
+                    batched += 1;
+                }
+                if let Some(builder) = scratch.composite.take()
+                    && let Ok(path) = builder.build()
+                {
+                    window.paint_path(path, wire.0.start_color);
+                }
             }
-        },
-    );
-    let mut paint = |path: jellyflow::EdgePathView<'_>,
+        }
+    }
+    let mut paint = |item: Option<&jellyflow::EdgePaintItem>,
+                     path: jellyflow::EdgePathView<'_>,
                      input: EdgeInkInput<Hsla>,
                      labels: &[ViewRect],
                      gaps: &[EdgeCrossingGap]| {
-        if let Some(wire) = Wire::resolve(
+        if let Some(mut wire) = Wire::resolve(
             input
                 .with_dimmed_edge_opacity(dim_opacity)
                 .with_motion(reduce_motion, f64::from(edge_anim_phase)),
             &palette,
         ) {
+            if let Some(item) = item {
+                groups.join_leg(item, &mut wire.0);
+            }
             any_animated |= wire.paint(bounds, viewport, path, (labels, gaps), scratch, window)
                 && wire.0.moving;
         }
@@ -234,12 +257,16 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
         (true, elevated_start, &plan.elevated_edges),
     ] {
         for (index, item) in edges.iter().enumerate() {
+            if !elevated && index < batched {
+                continue;
+            }
             if let Some(path) = plan.path(item, view) {
                 let labels = match item.view_edge {
                     ViewEdgeId::Authored(id) => label_rects.knockouts_for_edge(id),
                     ViewEdgeId::Structural(_) => &[],
                 };
                 paint(
+                    Some(item),
                     path,
                     EdgeInkInput::from_edge_item(
                         item,
@@ -258,6 +285,7 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
                 && let Some(path) = plan.bracket_path(item)
             {
                 paint(
+                    None,
                     path,
                     EdgeInkInput::from_summary_bracket(
                         item,
@@ -271,6 +299,7 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
             }
         }
     }
+    scratch.groups = groups;
     any_animated
 }
 

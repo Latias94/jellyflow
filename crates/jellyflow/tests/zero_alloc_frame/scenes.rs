@@ -256,7 +256,7 @@ fn fork_underline_and_summary() {
             );
             assert_eq!(plan.resting_edges.len(), 2);
             if fork {
-                assert!(!plan.fork_trunks.is_empty());
+                assert!(!plan.shared_trunks.is_empty());
             } else {
                 let edge = &plan.resting_edges[0];
                 assert!(
@@ -458,6 +458,119 @@ fn horizontal_auto_drag_reorders_authored_and_structural_peers_without_allocatio
             if i >= 10 {
                 assert_eq!(n, 0, "mixed={mixed} frame={i}");
             }
+        }
+    }
+}
+
+#[test]
+fn organic_crossings_ghosts_and_group_styles_reuse_storage() {
+    let mut graph: Graph = Graph::new();
+    let mut wire = |y| {
+        let root = graph.add_node(card(40., y));
+        [y - 80., y + 80.].map(|top| {
+            let child = graph.add_node(card(380., top));
+            graph.add_edge(
+                Edge::with_anchors(
+                    root,
+                    EdgeAnchor::side(HandlePosition::Right),
+                    child,
+                    EdgeAnchor::side(HandlePosition::Left),
+                    (),
+                )
+                .with_route(EdgeRoute::organic_trunk())
+                .with_source_marker(EdgeMarkerKind::Circle),
+            )
+        })
+    };
+    let live = wire(150.);
+    let removed = wire(420.);
+    let a = graph.add_node(card(102., 0.));
+    let b = graph.add_node(card(102., 270.));
+    graph.add_edge(
+        Edge::with_anchors(
+            a,
+            EdgeAnchor::side(HandlePosition::Bottom),
+            b,
+            EdgeAnchor::side(HandlePosition::Top),
+            (),
+        )
+        .with_route(EdgeRoute::Straight),
+    );
+    let mut store = GraphStore::new(graph);
+    let mut profile = CanvasProfile::default();
+    profile.motion.exit_ghost.enabled = true;
+    profile.scene.edge_crossings = EdgeCrossingPolicy::Gap {
+        width_px: 6.,
+        max_crossings: 8,
+    };
+    let mut engine = CanvasEngine::new(profile);
+    let mut host = Host::default();
+    host.draw(&mut engine, &store);
+    let mut selection = Selection::default();
+    selection.edges.extend(live);
+    engine.set_selection(&store, selection);
+    host.draw(&mut engine, &store);
+    let mut knobs = 0;
+    for knob in host.frame.reconnect_knobs() {
+        if knob.endpoint == EdgeEndpoint::Source {
+            knobs += 1;
+            assert!(knob.screen_pos.distance_to(ViewPoint::new(164., 180.)) >= 17.99);
+        }
+    }
+    assert_eq!(knobs, 2);
+    let stale = host.frame.edge_plan.shared_trunks[0];
+    for (i, id) in removed.into_iter().enumerate() {
+        store.delete([], [id]);
+        engine.sync(&store);
+        host.draw(&mut engine, &store);
+        assert_eq!(host.frame.exiting_trunks.len(), i);
+    }
+    assert!(host.frame.edge_plan.trunk_commands(&stale).is_none());
+    assert!(host.frame.edge_plan.trunk_crossing_gaps(&stale).is_empty());
+    let mut groups = TrunkStyleAccumulator::new();
+    let palette = EdgeInkPalette::new(0, 1);
+    for i in 0..24 {
+        let n = allocations(|| {
+            host.draw(&mut engine, &store);
+            assert_eq!(host.frame.exiting_trunks.len(), 1);
+            let plan = &host.frame.edge_plan;
+            assert_eq!(plan.shared_trunks.len(), 1);
+            let t = &plan.shared_trunks[0];
+            assert_eq!(t.member_count, 2);
+            assert_eq!(t.source_marker, EdgeMarkerKind::Circle);
+            assert_eq!(plan.trunk_crossing_gaps(t).len(), 1);
+            groups.retain_exits(&host.frame.exiting_trunks);
+            let ghost = &host.frame.exiting_trunks[0];
+            let input = groups.exiting_input(ghost, 1., 2.);
+            let mut ghost_ink = resolve_edge_ink(input, &palette, |c, _| c, |_| true).unwrap();
+            groups.finish_stem(&ghost.trunk, &mut ghost_ink);
+            groups.clear();
+            for item in &plan.elevated_edges {
+                assert_eq!(item.source_marker, EdgeMarkerKind::None);
+                assert_eq!(item.source_marker_backoff_px, 0.);
+                groups.record_edge_item(
+                    item,
+                    EdgeStyle::new().with_color(7).with_taper(8., 2.),
+                    1,
+                    2.,
+                );
+            }
+            let input = groups.resolve(t, EdgeStyle::new(), 1., 2.);
+            let mut ink = resolve_edge_ink(input, &palette, |c, _| c, |_| true).unwrap();
+            groups.finish_stem(t, &mut ink);
+            assert_eq!(ink.start_color, 7);
+            let mut leg = resolve_edge_ink(
+                input.with_role(EdgeVisualRole::Selected),
+                &palette,
+                |c, _| c,
+                |_| true,
+            )
+            .unwrap();
+            groups.join_leg(&plan.elevated_edges[0], &mut leg);
+            assert_eq!(leg.width_at(0.), ink.width_at(1.));
+        });
+        if i >= 6 {
+            assert_eq!(n, 0);
         }
     }
 }

@@ -69,6 +69,20 @@ fn authored_route(
     source: crate::EdgeEndpointPosition,
     target: crate::EdgeEndpointPosition,
 ) -> EdgeRoute {
+    if let EdgeRoute::OrganicTrunk {
+        stem_offset,
+        curvature,
+        underline,
+        ..
+    } = route
+        && !has_waypoints
+        && !crate::routing::organic_eligible(source, target, stem_offset)
+    {
+        return EdgeRoute::MindmapBranch {
+            curvature,
+            underline,
+        };
+    }
     if let EdgeRoute::ForkSpine { spine_offset, .. } = route
         && !has_waypoints
         && (!crate::routing::fork_endpoints_compatible(source, target, spine_offset)
@@ -216,9 +230,20 @@ pub(super) fn route_bounding_margin(
                 base
             }
         }
-        // Both control factors are <= 1. The 16-unit underline fits in
-        // the minimum 24-unit reach even for coincident endpoints.
-        EdgeRoute::MindmapBranch { .. } => span.max(24.0) + lane,
+        // The stem lies inside the canonical endpoint box. Bound both outward
+        // controls for non-opposing handles, including backward departures.
+        EdgeRoute::MindmapBranch {
+            curvature,
+            underline,
+        }
+        | EdgeRoute::OrganicTrunk {
+            curvature,
+            underline,
+            ..
+        } => {
+            let c = curvature.clamp(0.05, 0.95);
+            (span * c.min(0.65).max(1. - 0.5 * c) + lane).max(if underline { 16. } else { 0. })
+        }
         // Rounded corners interpolate inside the adjacent legs. Step gaps
         // only retract, and all split coordinates come from gaps or center.
         EdgeRoute::Orthogonal { offset, .. } | EdgeRoute::SmoothStep { offset, .. } => {
@@ -412,7 +437,10 @@ impl CanvasView {
                 };
                 if index == 0
                     && fp.waypoints.is_empty()
-                    && matches!(route, EdgeRoute::ForkSpine { .. })
+                    && matches!(
+                        route,
+                        EdgeRoute::ForkSpine { .. } | EdgeRoute::OrganicTrunk { .. }
+                    )
                 {
                     let dst_anchor = effective_route_anchor(dst, fp.target, fp.target_anchor);
                     let port = dst_anchor
@@ -429,7 +457,7 @@ impl CanvasView {
                         )
                         && matches!(
                             authored_route(route, false, [anchor, dst_anchor], start, end),
-                            EdgeRoute::ForkSpine { .. }
+                            EdgeRoute::ForkSpine { .. } | EdgeRoute::OrganicTrunk { .. }
                         )
                     {
                         continue;
@@ -914,7 +942,13 @@ impl CanvasView {
                 )
             });
         extra.clear();
-        let (mut path, trunk_segment) = if let EdgeRoute::ForkSpine {
+        let (mut path, trunk_segment) = if matches!(route, EdgeRoute::OrganicTrunk { .. })
+            && waypoints.is_empty()
+        {
+            let mut path = path;
+            let part = crate::routing::refill_organic(&mut path, route, endpoints, lane as f32)?;
+            (path, Some(part))
+        } else if let EdgeRoute::ForkSpine {
             spine_offset,
             border_radius,
         } = route
@@ -1029,9 +1063,7 @@ impl CanvasView {
             .conservative_bounds
             .or_else(|| path.conservative_bounds())?;
 
-        if let Some((a, b)) = trunk_segment
-            && let Some(stem) = CanvasRect::from_points(a, b)
-        {
+        if let Some(stem) = trunk_segment.and_then(crate::SharedTrunkPart::bounds) {
             bounds = bounds.union(stem).unwrap_or(bounds);
         }
 

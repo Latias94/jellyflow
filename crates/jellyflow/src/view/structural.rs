@@ -95,7 +95,7 @@ pub struct CachedStructuralRoute {
     pub flattened: FlattenedEdgePath,
     pub(crate) curves: crate::routing::QueryCurves,
     pub bounds: CanvasRect,
-    pub trunk_segment: Option<(CanvasPoint, CanvasPoint)>,
+    pub trunk_segment: Option<crate::SharedTrunkPart>,
 }
 
 /// Canonical endpoints determine trunk membership before either side is spread.
@@ -428,7 +428,10 @@ impl CanvasView {
         }
         let vertical = axes.sibling_axis == crate::BranchAxis::Vertical;
         let underline = to.applies_underline_at(record.branch.depth as usize, vertical);
-        if underline && let EdgeRoute::MindmapBranch { underline, .. } = &mut route {
+        if underline
+            && let EdgeRoute::MindmapBranch { underline, .. }
+            | EdgeRoute::OrganicTrunk { underline, .. } = &mut route
+        {
             *underline = false;
         }
         let outline_rail = if layout_mode == BranchLayoutMode::IndentOutline
@@ -515,7 +518,10 @@ impl CanvasView {
                         curvature: curvature.min(0.35),
                         underline: false,
                     },
-                    EdgeRoute::Straight | EdgeRoute::Arc { .. } | EdgeRoute::Bezier { .. } => route,
+                    EdgeRoute::OrganicTrunk { .. }
+                    | EdgeRoute::Straight
+                    | EdgeRoute::Arc { .. }
+                    | EdgeRoute::Bezier { .. } => route,
                     EdgeRoute::ForkSpine { .. }
                     | EdgeRoute::Orthogonal { .. }
                     | EdgeRoute::SmoothStep { .. }
@@ -524,6 +530,28 @@ impl CanvasView {
                         underline: false,
                     },
                 };
+            }
+            if let EdgeRoute::OrganicTrunk {
+                stem_offset,
+                curvature,
+                underline,
+                ..
+            } = route
+            {
+                if dragging_parent.is_some()
+                    || matches!(
+                        from,
+                        BranchAttachment::Floating(crate::FloatingStrategy::RectIntersection)
+                    )
+                    || !crate::routing::organic_eligible(source, target, stem_offset)
+                {
+                    route = EdgeRoute::MindmapBranch {
+                        curvature,
+                        underline,
+                    };
+                } else {
+                    centered[0] = None;
+                }
             }
             if let EdgeRoute::ForkSpine { spine_offset, .. } = route {
                 if dragging_parent.is_some()
@@ -612,10 +640,11 @@ impl CanvasView {
             .map(|old| (old.path, old.flattened, old.curves))
             .unwrap_or_else(|| (EdgePath::empty(), Default::default(), Default::default()));
         let (mut path, trunk_segment) = if rail {
-            (
-                indent_outline_rail_path(source.point, target.point, old_path.commands)?,
-                None,
-            )
+            indent_outline_rail_path(source.point, target.point, old_path.commands)?
+        } else if matches!(route, EdgeRoute::OrganicTrunk { .. }) {
+            let mut path = old_path;
+            let part = crate::routing::refill_organic(&mut path, route, endpoints, 0.)?;
+            (path, Some(part))
         } else if let EdgeRoute::ForkSpine {
             spine_offset,
             border_radius,
@@ -634,9 +663,7 @@ impl CanvasView {
             path.commands.push(crate::PathCommand::LineTo(end));
         }
         let mut bounds = path.conservative_bounds()?;
-        if let Some((a, b)) = trunk_segment
-            && let Some(stem) = CanvasRect::from_points(a, b)
-        {
+        if let Some(stem) = trunk_segment.and_then(crate::SharedTrunkPart::bounds) {
             bounds = bounds.union(stem).unwrap_or(bounds);
         }
         if query.is_some_and(|q| !q.intersects(bounds)) {
@@ -1046,16 +1073,36 @@ fn indent_outline_rail_path(
     source: CanvasPoint,
     target: CanvasPoint,
     mut commands: Vec<crate::PathCommand>,
-) -> Option<EdgePath> {
+) -> Option<(EdgePath, Option<crate::SharedTrunkPart>)> {
     if !source.is_finite() || !target.is_finite() {
         return None;
+    }
+    // Fan-out may move a centered child above the parent after rail selection.
+    if target.y <= source.y {
+        let ends = EdgePosition {
+            source: crate::EdgeEndpointPosition {
+                point: source,
+                position: HandlePosition::Bottom,
+            },
+            target: crate::EdgeEndpointPosition {
+                point: target,
+                position: HandlePosition::Left,
+            },
+        };
+        let mut path = EdgePath::empty();
+        path.commands = commands;
+        return Some((
+            crate::routing::refill_route(path, EdgeRoute::mindmap_branch(), ends, &[], None, 0.)?,
+            None,
+        ));
     }
     let dx = target.x - source.x;
     let dy = target.y - source.y;
     let r = dx.abs().min(dy.abs()).min(10.0);
     let corner = CanvasPoint::new(source.x, target.y);
     commands.clear();
-    commands.push(crate::PathCommand::MoveTo(source));
+    let bottom = CanvasPoint::new(source.x, target.y - if r > 0.5 { r } else { 0. });
+    commands.push(crate::PathCommand::MoveTo(bottom));
     if r > 0.5 && dx.abs() > 0.5 && dy.abs() > 0.5 {
         let sy = dy.signum();
         let sx = dx.signum();
@@ -1063,9 +1110,7 @@ fn indent_outline_rail_path(
         let after = CanvasPoint::new(source.x + sx * r, target.y);
         // Quarter-circle cubic approximation (k = 0.5522847).
         let k = 0.552_284_7 * r;
-        if (before.y - source.y).abs() > 0.25 {
-            commands.push(crate::PathCommand::LineTo(before));
-        }
+
         commands.push(crate::PathCommand::CubicTo {
             control1: CanvasPoint::new(source.x, before.y + sy * k),
             control2: CanvasPoint::new(after.x - sx * k, target.y),
@@ -1075,9 +1120,6 @@ fn indent_outline_rail_path(
             commands.push(crate::PathCommand::LineTo(target));
         }
     } else {
-        if corner != source {
-            commands.push(crate::PathCommand::LineTo(corner));
-        }
         if target != corner {
             commands.push(crate::PathCommand::LineTo(target));
         }
@@ -1091,7 +1133,13 @@ fn indent_outline_rail_path(
             offset_y: (mid.y - source.y).abs(),
         },
     };
-    path.is_finite().then_some(path)
+    path.is_finite().then_some((
+        path,
+        (bottom != source).then_some(crate::SharedTrunkPart::OutlineRail {
+            top: source,
+            bottom,
+        }),
+    ))
 }
 #[test]
 fn poisoned_summary_entries_recover() {

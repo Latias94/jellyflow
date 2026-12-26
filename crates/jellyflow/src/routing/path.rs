@@ -654,7 +654,7 @@ pub(crate) fn command_endpoint(command: &PathCommand) -> CanvasPoint {
     }
 }
 
-pub(crate) fn commands_conservative_bounds(commands: &[PathCommand]) -> Option<CanvasRect> {
+pub fn commands_conservative_bounds(commands: &[PathCommand]) -> Option<CanvasRect> {
     let mut bounds = PathBounds::default();
     for command in commands {
         match *command {

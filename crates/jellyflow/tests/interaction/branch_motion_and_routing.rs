@@ -76,7 +76,14 @@ fn fork_spines_share_only_the_parent_stem_in_each_orientation() {
                 position: axes.incoming_handle,
             };
             let split = fork_spine_segments(source, target, 28.0, 10.0).unwrap();
-            assert_eq!(split.trunk_segment, Some((origin, junction)));
+            assert_eq!(
+                split.trunk_segment,
+                Some(jellyflow::SharedTrunkPart::ForkStemAndSpine {
+                    stem: Some((origin, junction)),
+                    junction,
+                    spine_end: None
+                })
+            );
             assert_eq!(split.branch_path.commands[0], PathCommand::MoveTo(junction));
             assert!(
                 split

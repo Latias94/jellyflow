@@ -181,10 +181,11 @@ fn coincident_forks_keep_both_parents_and_underlines_have_finite_hit_exclusion()
     let plan = view.build_edge_paint_plan_for_edges(&graph, &Default::default(), &[]);
     for parent in parents {
         assert_eq!(
-            plan.fork_trunks
+            plan.shared_trunks
                 .iter()
-                .filter(|trunk| trunk.parent == parent)
-                .count(),
+                .filter(|trunk| trunk.group.parent == parent)
+                .map(|t| plan.trunk_commands(t).unwrap().len() / 2)
+                .sum::<usize>(),
             2
         );
     }

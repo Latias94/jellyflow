@@ -18,20 +18,20 @@ use egui::{
 };
 use jellyflow::{
     CanvasPoint, CanvasView, DropIntent, EdgeFlattenOptions, EdgeInkInput, EdgeInkPalette,
-    EdgeKind, EdgeMarkerKind, EdgePaintPlan, ForkWingAccumulator, FramePlan, GraphSource,
-    GridOctave, HandlePosition, HitTarget, InteractionPresentation, MAX_STROKE_WIDTH_PX,
-    MAX_VISIBLE_DASHES, MiniMapScene, NodeEmphasis, PathCommand, ResolvedEdgeInk, ViewPoint,
-    ViewRect, ViewSize, ViewportTransform, clip_segment_to_rect_f64, compute_grid_octaves,
-    flatten_edge_path, resolve_edge_ink, sanitize_dash_pattern_min, walk_visible_stroke_runs,
+    EdgeMarkerKind, EdgePaintPlan, FramePlan, GraphSource, GridOctave, HitTarget,
+    InteractionPresentation, MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES, MiniMapScene, NodeEmphasis,
+    PathCommand, ResolvedEdgeInk, TrunkStyleAccumulator, ViewPoint, ViewRect, ViewSize,
+    ViewportTransform, compute_grid_octaves, flatten_edge_path, resolve_edge_ink,
+    sanitize_dash_pattern_min, walk_visible_stroke_runs,
 };
-
-use rustc_hash::FxHashMap;
 
 use crate::theme::finite_opacity;
 use crate::{
     BackgroundPattern, BackgroundVignette, CanvasAppearance, CanvasTheme, EdgeStyleTarget,
     FlowCanvasCallbacks,
 };
+#[cfg(test)]
+use jellyflow::EdgeKind;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Projection {

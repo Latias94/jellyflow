@@ -286,6 +286,7 @@ pub struct FramePlan {
     pub drop_preview_opacity: f32,
     pub exiting_nodes: Vec<super::ExitingNodeItem>,
     pub exiting_edges: Vec<super::ExitingEdgeItem>,
+    pub exiting_trunks: Vec<super::ExitingTrunkItem>,
 
     pub keyboard_focus_visible: bool,
 }
@@ -350,6 +351,7 @@ impl FramePlan {
         self.foreground_nodes.clear();
         self.exiting_nodes.clear();
         self.exiting_edges.clear();
+        self.exiting_trunks.clear();
         self.presentation.clear();
         self.edge_plan.clear();
         self.hit_plan.clear();
@@ -731,6 +733,7 @@ impl CanvasView {
             policy,
             options,
             &mut layout,
+            profile.scene.handle_hit_radius_px,
             true,
             Some(&live.edges),
             &offscreen_labels,
@@ -823,6 +826,7 @@ impl CanvasView {
         out.drop_preview_opacity = f32::from(presentation.drop_preview.is_some());
         out.exiting_nodes.clear();
         out.exiting_edges.clear();
+        out.exiting_trunks.clear();
         out.stats = stats;
         out.viewport = layout.viewport;
         out.viewport_size = layout.viewport_size;

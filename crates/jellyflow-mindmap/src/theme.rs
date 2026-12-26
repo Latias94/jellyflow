@@ -546,7 +546,7 @@ impl MindmapTheme {
     }
 
     /// Cycle from the inherited route to its alternative, the other explicit
-    /// style, then back to inheritance. A missing node also returns None.
+    /// style, an organic trunk, then back to inheritance. A missing node also returns None.
     pub fn cycle_branch_connector_style<S: GraphSource + ?Sized>(
         &self,
         source: &S,
@@ -571,6 +571,11 @@ impl MindmapTheme {
         match card.branch_connector {
             None => Some(first),
             Some(style) if style == first => Some(second),
+            Some(style) if style == second => Some(
+                BranchConnectorStyle::new()
+                    .with_route(EdgeRoute::organic_trunk())
+                    .with_attachment(BranchAttachment::SideCenter),
+            ),
             _ => None,
         }
     }
@@ -740,6 +745,13 @@ impl MindmapTheme {
             MindmapSkeleton::balanced_pills(),
             ColorPalette::nordic_light(),
         )
+    }
+    /// Tapered, colored branches on a common stem, with the balanced layout.
+    pub fn organic_trunk_rainbow() -> Self {
+        let mut theme = Self::balanced_rainbow_light();
+        theme.skeleton.name = "Organic Trunk Rainbow".into();
+        theme.skeleton.branch.route = EdgeRoute::organic_trunk();
+        theme
     }
     pub fn structured_study() -> Self {
         Self::study_cards_light()

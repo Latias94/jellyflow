@@ -105,6 +105,7 @@ pub fn edge_style(store: &StudyStore, theme: &MindmapTheme, target: &EdgeStyleTa
     let dark = theme.palette.surface.dark;
     let style = EdgeStyle::default();
     match *target {
+        EdgeStyleTarget::SharedTrunk { .. } => style.with_color(color(theme.palette.neutral_trunk)),
         EdgeStyleTarget::Edge {
             target: dst,
             branch_depth,

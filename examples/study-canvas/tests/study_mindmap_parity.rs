@@ -1091,8 +1091,14 @@ fn subtree_connector_override_inherits_and_undo_restores_each_step() {
             .is_some()
     );
     cycle(&mut store);
+    let organic = store.graph().clone();
+    assert_eq!(
+        store.card(id(3)).unwrap().branch_connector.unwrap().route,
+        Some(EdgeRoute::organic_trunk())
+    );
+    cycle(&mut store);
     assert!(store.card(id(3)).unwrap().branch_connector.is_none());
-    for snapshot in [fork, underline, before] {
+    for snapshot in [organic, fork, underline, before] {
         assert!(store.undo());
         assert_eq!(store.graph(), &snapshot);
     }

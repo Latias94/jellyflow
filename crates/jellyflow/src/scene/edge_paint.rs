@@ -6,11 +6,16 @@ use crate::model::{EdgeKind, EdgeMarkerKind};
 use crate::profile::EdgeLodPolicy;
 use crate::view::{LiveGeometry, NodeEmphasis, has_visual_override, shared_edge_translation};
 use crate::{
-    CachedEdgeRoute, CanvasPoint, CanvasRect, CanvasView, EdgeFacts, EdgeId, EdgePath, GraphSource,
-    HandlePosition, InteractionPresentation, PortId, ViewEdgeId, ViewPoint, ViewRect, ViewSize,
+    CachedEdgeRoute, CanvasPoint, CanvasRect, CanvasView, EdgeFacts, EdgeId, GraphSource,
+    HandlePosition, InteractionPresentation, PathCommand, PortId, SharedTrunkPart, ViewEdgeId,
+    ViewPoint, ViewRect, ViewSize,
 };
 
-use super::{EdgePaintItem, EdgePaintPlan, EdgePathRef, ForkTrunkPaintItem};
+use super::items::ArenaSpan;
+use super::{
+    EdgePaintItem, EdgePaintPlan, EdgePathRef, SharedTrunkPaintItem, TrunkFamily,
+    TrunkGeometryKind, TrunkGroupKey,
+};
 
 const PAINT_MARGIN: f32 =
     (crate::stroke::MAX_STROKE_WIDTH_PX + crate::stroke::MAX_HALO_WIDTH_PX) * 0.5 + 32.;
@@ -39,102 +44,200 @@ impl CrossingWork {
     }
 }
 
-type PointKey = (i64, i64);
-type Stem = (crate::NodeId, HandlePosition, PointKey, PointKey);
-type Ray = (
-    crate::NodeId,
-    HandlePosition,
-    PointKey,
-    std::cmp::Ordering,
-    std::cmp::Ordering,
-);
-pub(crate) fn collect_fork_trunks_into(
-    stems: &mut FxHashSet<Stem>,
-    spines: &mut rustc_hash::FxHashMap<Ray, usize>,
-    trunks: &mut Vec<ForkTrunkPaintItem>,
-    parent: crate::NodeId,
-    side: HandlePosition,
-    segment: Option<(CanvasPoint, CanvasPoint)>,
-    leg_start: Option<CanvasPoint>,
-) {
-    let Some((start, end)) = segment else {
-        return;
-    };
-    // Quantize subpixel noise without conflating distinct ports or offsets on a wing.
-    let key = |p: CanvasPoint| {
-        (
-            (f64::from(p.x) * 1024.).round() as i64,
-            (f64::from(p.y) * 1024.).round() as i64,
-        )
-    };
-    if start != end && stems.insert((parent, side, key(start), key(end))) {
-        trunks.push(ForkTrunkPaintItem {
+#[derive(Debug, Clone, Copy)]
+struct Arms {
+    start: CanvasPoint,
+    junction: CanvasPoint,
+    ends: [Option<CanvasPoint>; 2],
+}
+#[derive(Debug, Default, Clone)]
+struct Trunks {
+    indices: rustc_hash::FxHashMap<TrunkGroupKey, usize>,
+    arms: Vec<Arms>,
+}
+impl SharedTrunkPart {
+    pub(super) fn group_geometry(
+        self,
+        parent: crate::NodeId,
+        side: HandlePosition,
+        port: Option<PortId>,
+    ) -> (
+        TrunkGroupKey,
+        CanvasPoint,
+        CanvasPoint,
+        Option<CanvasPoint>,
+        f32,
+    ) {
+        let (family, start, junction, end, offset) = match self {
+            SharedTrunkPart::OrganicStem {
+                start,
+                junction,
+                stem_offset,
+            } => (
+                TrunkFamily::OrganicTrunk,
+                start,
+                junction,
+                None,
+                stem_offset,
+            ),
+            SharedTrunkPart::OutlineRail { top, bottom } => {
+                (TrunkFamily::OutlineRail, top, top, Some(bottom), 0.)
+            }
+            SharedTrunkPart::ForkStemAndSpine {
+                stem,
+                junction,
+                spine_end,
+            } => (
+                TrunkFamily::ForkSpine,
+                stem.map_or(junction, |s| s.0),
+                junction,
+                spine_end,
+                0.,
+            ),
+        };
+        let group = TrunkGroupKey {
             parent,
             side,
-            start,
-            end,
-        });
-    }
-    let Some(leg) = leg_start else {
-        return;
-    };
-    if leg == end {
-        return;
-    }
-    // Collinear runs on the same ray overlap. Paint their union only once.
-    let ray = (
-        parent,
-        side,
-        key(end),
-        leg.x.total_cmp(&end.x),
-        leg.y.total_cmp(&end.y),
-    );
-    let index = *spines.entry(ray).or_insert_with(|| {
-        trunks.push(ForkTrunkPaintItem {
-            parent,
-            side,
-            start: end,
-            end: leg,
-        });
-        trunks.len() - 1
-    });
-    let spine = &mut trunks[index];
-    if end.distance_to(leg) > end.distance_to(spine.end) {
-        spine.end = leg;
+            family,
+            source_port: port,
+            quantized_anchor: [start.x, start.y].map(|x| (f64::from(x) * 1024.).round() as i64),
+            geometry: [start.x, start.y, junction.x, junction.y, offset]
+                .map(|x| if x == 0. { 0 } else { x.to_bits() }),
+        };
+        (group, start, junction, end, offset)
     }
 }
-
-pub(crate) fn collect_fork_trunks(
-    entries: impl IntoIterator<
-        Item = (
-            crate::NodeId,
-            HandlePosition,
-            Option<(CanvasPoint, CanvasPoint)>,
-            Option<CanvasPoint>,
-        ),
-    >,
-) -> Vec<ForkTrunkPaintItem> {
-    let mut stems = FxHashSet::default();
-    let mut spines = rustc_hash::FxHashMap::default();
-    let mut trunks = Vec::new();
-    for (parent, side, segment, leg_start) in entries {
-        collect_fork_trunks_into(
-            &mut stems,
-            &mut spines,
-            &mut trunks,
-            parent,
-            side,
-            segment,
-            leg_start,
-        );
+impl Trunks {
+    fn clear(&mut self) {
+        self.indices.clear();
+        self.arms.clear();
     }
-    trunks
+    fn add(
+        &mut self,
+        plan: &mut EdgePaintPlan,
+        item: &mut EdgePaintItem,
+        port: Option<PortId>,
+        part: Option<SharedTrunkPart>,
+    ) {
+        let Some(part) = part else { return };
+        let (group, start, junction, end, offset) =
+            part.group_geometry(item.effective_source, item.source_side, port);
+        let family = group.family;
+        let ratio = (offset / (offset + 96.)).min(0.45);
+        let index = *self.indices.entry(group).or_insert_with(|| {
+            let i = self.arms.len();
+            self.arms.push(Arms {
+                start,
+                junction,
+                ends: [None; 2],
+            });
+            plan.shared_trunks.push(SharedTrunkPaintItem {
+                group,
+                geometry: if family == TrunkFamily::ForkSpine {
+                    TrunkGeometryKind::OrthogonalFork { junction }
+                } else {
+                    TrunkGeometryKind::ContinuousPath
+                },
+                kind: item.kind,
+                stem_taper_ratio: ratio,
+                member_count: 0,
+                all_dimmed: true,
+                all_simplified: true,
+                stem_length: start.distance_to(junction),
+                hide_markers: true,
+                lod_opacity: 0.,
+                source_marker: EdgeMarkerKind::None,
+                source_marker_backoff_px: 0.,
+                generation: plan.generation,
+                commands: Default::default(),
+                crossing_gaps: Default::default(),
+            });
+            i
+        });
+        let trunk = &mut plan.shared_trunks[index];
+        if let Some(p) = end {
+            let slot =
+                &mut self.arms[index].ends[usize::from(p.x < junction.x || p.y < junction.y)];
+            if slot.is_none_or(|q| junction.distance_to(q) < junction.distance_to(p)) {
+                *slot = Some(p);
+            }
+        }
+        trunk.member_count += 1;
+        trunk.all_simplified &= item.simplified_lod;
+        trunk.all_dimmed &= item.emphasis == NodeEmphasis::Dimmed;
+        trunk.lod_opacity = trunk.lod_opacity.max(item.lod_opacity);
+        trunk.hide_markers &= item.hide_markers;
+        if trunk.source_marker == EdgeMarkerKind::None {
+            trunk.source_marker = item.source_marker;
+            trunk.source_marker_backoff_px = item.source_marker_backoff_px;
+        }
+        item.trunk_group = Some(group);
+        item.trunk_taper_ratio = ratio;
+        item.source_marker = EdgeMarkerKind::None;
+        item.source_marker_backoff_px = 0.;
+    }
+    fn finish(&self, plan: &mut EdgePaintPlan) {
+        for (arm, item) in self.arms.iter().zip(&mut plan.shared_trunks) {
+            let mut line = |a, b| {
+                item.commands
+                    .push(&mut plan.trunk_commands, PathCommand::MoveTo(a));
+                item.commands
+                    .push(&mut plan.trunk_commands, PathCommand::LineTo(b));
+            };
+            if arm.start != arm.junction {
+                line(arm.start, arm.junction);
+            }
+            for &end in arm.ends.iter().flatten() {
+                line(arm.junction, end);
+            }
+        }
+    }
 }
-
+impl EdgePaintPlan {
+    /// Stable within this generation, in bottom-layer painter order.
+    pub fn trunk_index(&self, key: TrunkGroupKey) -> Option<usize> {
+        self.scratch
+            .trunks
+            .indices
+            .get(&key)
+            .copied()
+            .filter(|&i| self.shared_trunks.get(i).is_some_and(|t| t.group == key))
+    }
+    pub(crate) fn filtered_trunks(
+        &self,
+        source: &(impl GraphSource + ?Sized),
+        view: &CanvasView,
+        edges: &[&EdgePaintItem],
+    ) -> Self {
+        let mut out = Self::default();
+        out.clear();
+        let mut groups = Trunks::default();
+        for mut item in edges.iter().copied().copied() {
+            let Some(key) = item.trunk_group else {
+                continue;
+            };
+            let part = match item.view_edge {
+                ViewEdgeId::Authored(id) => view.edge_route(id).and_then(|r| r.trunk_segment),
+                ViewEdgeId::Structural(id) => {
+                    view.structural_route(id).and_then(|r| r.trunk_segment)
+                }
+            };
+            if let Some(t) = self.trunk_index(key).map(|i| &self.shared_trunks[i]) {
+                item.source_marker = item
+                    .authored_edge()
+                    .and_then(|edge| source.edge(edge))
+                    .map_or(EdgeMarkerKind::None, |facts| facts.source_marker);
+                item.source_marker_backoff_px = t.source_marker_backoff_px;
+            }
+            groups.add(&mut out, &mut item, key.source_port, part);
+        }
+        groups.finish(&mut out);
+        out
+    }
+}
 #[derive(Debug, Default, Clone)]
 pub(super) struct EdgePaintScratch {
-    stems: FxHashSet<Stem>,
-    spines: rustc_hash::FxHashMap<Ray, usize>,
+    trunks: Trunks,
     ids: Vec<crate::NodeId>,
     authored: Vec<(i32, EdgeId)>,
     crossings: CrossingScratch,
@@ -262,26 +365,13 @@ impl CanvasView {
         plan.clear();
         let mut scratch = std::mem::take(&mut plan.scratch);
         let EdgePaintScratch {
-            stems,
-            spines,
+            trunks,
             ids,
             authored,
             ..
         } = &mut scratch;
-        stems.clear();
-        spines.clear();
+        trunks.clear();
         ids.clear();
-        let mut trunks = std::mem::take(&mut plan.fork_trunks);
-        let mut trunk = |parent,
-                         side,
-                         segment: Option<(CanvasPoint, CanvasPoint)>,
-                         path: &EdgePath| {
-            let leg_start = match path.commands.first() {
-                Some(&crate::PathCommand::MoveTo(leg)) => Some(leg),
-                _ => None,
-            };
-            collect_fork_trunks_into(stems, spines, &mut trunks, parent, side, segment, leg_start);
-        };
         authored.clear();
         authored.extend(edges.iter().map(|&id| {
             (
@@ -302,16 +392,9 @@ impl CanvasView {
                 continue;
             };
             let proxied = route.proxied;
-            let has_fork_trunk = route.trunk_segment.is_some();
             let effective_source = route.effective_source;
             let effective_target = route.effective_target;
             let source_side = route.endpoints.source.position;
-            trunk(
-                effective_source,
-                source_side,
-                route.trunk_segment,
-                &route.path,
-            );
             let (branch_depth, root_branch) = self.branch_metadata(facts.target);
             let path = if live.edges.contains_key(&edge) {
                 plan.dynamic(&route.path, &route.flattened.segments)
@@ -343,7 +426,8 @@ impl CanvasView {
                 generation: plan.generation,
                 crossing_gaps: Default::default(),
                 paint: Default::default(),
-                has_fork_trunk,
+                trunk_group: None,
+                trunk_taper_ratio: 0.,
                 view_edge: crate::ViewEdgeId::Authored(edge),
                 source: facts.source,
                 target: facts.target,
@@ -374,6 +458,12 @@ impl CanvasView {
                 path,
             };
             item.protect_interaction(presentation);
+            trunks.add(
+                plan,
+                &mut item,
+                facts.source_anchor.port_id(),
+                route.trunk_segment,
+            );
             if elevated {
                 plan.elevated_edges.push(item);
             } else {
@@ -410,12 +500,6 @@ impl CanvasView {
                     continue;
                 };
                 let parent = route.parent;
-                trunk(
-                    parent,
-                    route.endpoints.source.position,
-                    route.trunk_segment,
-                    &route.path,
-                );
                 let (branch_depth, root_branch) = self.branch_metadata(child);
                 let selected = self.selection.structural_branches.contains(&child);
                 let hovered = presentation.hovered_structural_branch == Some(child);
@@ -430,7 +514,8 @@ impl CanvasView {
                     generation: plan.generation,
                     crossing_gaps: Default::default(),
                     paint: Default::default(),
-                    has_fork_trunk: route.trunk_segment.is_some(),
+                    trunk_group: None,
+                    trunk_taper_ratio: 0.,
                     view_edge: crate::ViewEdgeId::Structural(child),
                     source_side: route.endpoints.source.position,
                     kind: EdgeKind::Structural,
@@ -458,6 +543,7 @@ impl CanvasView {
                     },
                 };
                 item.protect_interaction(presentation);
+                trunks.add(plan, &mut item, None, route.trunk_segment);
                 if selected || hovered || emphasis == NodeEmphasis::Highlighted {
                     plan.elevated_edges.push(item);
                 } else {
@@ -465,7 +551,7 @@ impl CanvasView {
                 }
             }
         }
-        plan.fork_trunks = trunks;
+        trunks.finish(plan);
         if let crate::EdgeCrossingPolicy::Gap {
             width_px,
             max_crossings,
@@ -531,6 +617,19 @@ impl CanvasView {
         items.clear();
         sweep.clear();
         max_right.clear();
+        // Prefix painter order with the non-interactive groups. Their segments use
+        // the same sweep, viewport clipping and global work budgets as ordinary legs.
+        let ntrunks = plan.shared_trunks.len();
+        for (i, t) in plan.shared_trunks.iter().enumerate() {
+            if !t.all_simplified
+                && !t.hide_markers
+                && let Some(bounds) = plan
+                    .trunk_commands(t)
+                    .and_then(crate::routing::commands_conservative_bounds)
+            {
+                items.push((i, bounds));
+            }
+        }
         for (i, item) in plan
             .resting_edges
             .iter()
@@ -541,13 +640,22 @@ impl CanvasView {
                 && !item.hide_markers
                 && let Some(bounds) = bounds_for(item.view_edge)
             {
-                items.push((i, bounds))
+                items.push((ntrunks + i, bounds))
             }
         }
         visible_segments.clear();
         visible_ranges.clear();
         for &(index, _) in items.iter() {
-            let span = plan.ensure_paint(self, index, fine);
+            let span = if index < ntrunks {
+                let commands = plan.trunk_commands(&plan.shared_trunks[index]).unwrap();
+                fine.clear();
+                if crate::flatten_commands_into(commands, Default::default(), fine).is_err() {
+                    fine.clear();
+                }
+                ArenaSpan::append(&mut plan.dynamic_paint_segments, fine)
+            } else {
+                plan.ensure_paint(self, index - ntrunks, fine)
+            };
             let path = CrossingPath::from_span(span, &plan.dynamic_paint_segments);
             let start = visible_segments.len();
             let mut total = 0.0;
@@ -598,11 +706,17 @@ impl CanvasView {
             distances.clear();
             let (index, bounds) = items[lower];
             let at = |i: usize| {
-                if i < plan.resting_edges.len() {
+                if i < ntrunks {
+                    let key = plan.shared_trunks[i].group;
+                    return ([key.parent; 2], Some(key));
+                }
+                let i = i - ntrunks;
+                let e = if i < plan.resting_edges.len() {
                     plan.resting_edges[i]
                 } else {
                     plan.elevated_edges[i - plan.resting_edges.len()]
-                }
+                };
+                ([e.effective_source, e.effective_target], e.trunk_group)
             };
             let first = at(index);
             let start = max_right.partition_point(|&x| x < bounds.left());
@@ -624,9 +738,8 @@ impl CanvasView {
                     continue;
                 }
                 // Structural fork siblings share the effective source (their parent).
-                if [first.effective_source, first.effective_target]
-                    .iter()
-                    .any(|&id| id == second.effective_source || id == second.effective_target)
+                if first.0.iter().any(|id| second.0.contains(id))
+                    || (first.1.is_some() && first.1 == second.1)
                 {
                     continue;
                 }
@@ -649,10 +762,19 @@ impl CanvasView {
                 }
                 let upper_path = CrossingPath::from_span(upper.paint, &plan.dynamic_paint_segments);
                 let n = plan.resting_edges.len();
-                let item = if index < n {
-                    &mut plan.resting_edges[index]
+                let (span, gaps) = if index < ntrunks {
+                    (
+                        &mut plan.shared_trunks[index].crossing_gaps,
+                        &mut plan.trunk_crossings,
+                    )
                 } else {
-                    &mut plan.elevated_edges[index - n]
+                    let i = index - ntrunks;
+                    let item = if i < n {
+                        &mut plan.resting_edges[i]
+                    } else {
+                        &mut plan.elevated_edges[i - n]
+                    };
+                    (&mut item.crossing_gaps, &mut plan.crossing_gaps)
                 };
                 for &(i, base, len) in &visible_segments[lower.segments.clone()] {
                     let a = &lower_path.segments[i];
@@ -689,8 +811,8 @@ impl CanvasView {
                                 continue;
                             }
                             distances.insert(cell.to_bits(), distance);
-                            item.crossing_gaps.push(
-                                &mut plan.crossing_gaps,
+                            span.push(
+                                gaps,
                                 super::EdgeCrossingGap::at_distance(
                                     point, distance, total, width_px,
                                 ),

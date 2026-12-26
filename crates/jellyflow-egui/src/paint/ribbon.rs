@@ -19,6 +19,8 @@ pub(super) struct Scratch {
     stroke: Mesh,
     intervals: Vec<(f64, f64)>,
     run: Vec<StrokeSample>,
+    ramp: Vec<StrokeSample>,
+    widths: Vec<f32>,
 }
 
 // Theme, LOD and host opacity are already folded into these premultiplied stops.
@@ -68,6 +70,22 @@ pub(super) struct RibbonPaintStyle<'a> {
     pub origin: Pos2,
 }
 
+fn junction_caps(
+    ink: &ResolvedEdgeInk<Color32>,
+    start: f64,
+    mut caps: [StrokeCap; 2],
+) -> [StrokeCap; 2] {
+    if start == 0.
+        && ink.matching_junction
+        && ink.start_color.a() < 255
+        && ink.halo.is_none()
+        && ink.role_multiplier == 1.
+    {
+        caps[0] = StrokeCap::Butt;
+    }
+    caps
+}
+
 pub(super) fn paint(
     shapes: &mut Vec<Shape>,
     clip: Rect,
@@ -101,6 +119,8 @@ pub(super) fn paint(
         stroke,
         intervals,
         run,
+        ramp,
+        widths,
     } = scratch;
     if let Some(debug) = debug_knockouts {
         debug.extend_from_slice(knockouts);
@@ -123,7 +143,7 @@ pub(super) fn paint(
             let (Some(first), Some(last)) = (samples.first(), samples.last()) else {
                 return;
             };
-            if ink.simplified_lod && gaps.is_empty() {
+            if ink.simplified_lod && !ink.shared_leg && gaps.is_empty() {
                 let points: Vec<_> = samples
                     .iter()
                     .map(|s| origin + egui::vec2(s.point.x, s.point.y))
@@ -141,6 +161,15 @@ pub(super) fn paint(
                 ));
                 return;
             }
+            let samples = ink.ramp_samples(samples, interval, ramp);
+            widths.clear();
+            if ink.shared_leg {
+                widths.extend(
+                    samples
+                        .iter()
+                        .map(|s| 0.5 * ink.width_at(interval.progress(s.distance_px) as f32)),
+                );
+            }
             let mut draw = |mesh: &mut Mesh, colors, fringe_px: f32, is_glow: bool| {
                 let policy = StrokeCapPolicy {
                     endpoint_cap: cap,
@@ -151,13 +180,14 @@ pub(super) fn paint(
                     interval.shaft.clone(),
                     gaps,
                 );
+                let caps = junction_caps(ink, first.distance_px, caps);
                 let options = RibbonMeshOptions {
                     pixels_per_point,
                     caps,
+                    per_point_half_width: ink.shared_leg.then_some(widths.as_slice()),
                     half_widths: [ink.width_px, ink.end_width_px].map(|w| w * 0.5),
                     fringe_px,
                     cap_fringe_px: (is_glow && caps.contains(&StrokeCap::Butt)).then_some(0.0),
-                    ..Default::default()
                 };
                 vertices.clear();
                 indices.clear();
@@ -248,18 +278,6 @@ pub(super) fn marker_mesh(
     (!mesh.is_empty()).then(|| Shape::mesh(mesh))
 }
 
-pub(super) fn trunk(
-    a: Pos2,
-    b: Pos2,
-    stroke: Stroke,
-    pixels_per_point: f32,
-    scratch: &mut Scratch,
-) -> Shape {
-    let mut fork = Fork::new(a, stroke);
-    fork.stem = Some(b);
-    fork.shape(pixels_per_point, scratch)
-}
-
 pub(super) struct Fork {
     joint: Pos2,
     stroke: Stroke,
@@ -277,7 +295,7 @@ impl Fork {
         }
     }
 
-    pub fn shape(self, pixels_per_point: f32, scratch: &mut Scratch) -> Shape {
+    pub fn shape(&self, pixels_per_point: f32, scratch: &mut Scratch) -> Shape {
         let Scratch {
             builder,
             vertices,
@@ -320,12 +338,18 @@ impl Fork {
                 indices,
             ),
             (Some(stem), &[arm]) => strip(&[stem, self.joint, arm]),
-            (None, &[a, b]) => strip(&[a, b]),
+            (None, &[a, b]) => strip(&[a, self.joint, b]),
             (Some(end), []) | (None, &[end]) => strip(&[self.joint, end]),
             _ => false,
         };
         if !ok {
-            return Shape::Noop;
+            return Shape::Vec(
+                self.stem
+                    .iter()
+                    .chain(&self.arms)
+                    .map(|&p| Shape::line_segment([self.joint, p], self.stroke))
+                    .collect(),
+            );
         }
         let mut mesh = Mesh::default();
         submit(
@@ -380,15 +404,22 @@ mod tests {
     }
 
     #[test]
+    fn non_orthogonal_and_multi_arm_forks_never_drop_valid_segments() {
+        for count in [2, 3] {
+            let mut fork = Fork::new(Pos2::ZERO, Stroke::new(3., Color32::WHITE));
+            fork.stem = Some(pos2(-30., 0.));
+            fork.arms
+                .extend_from_slice(&[pos2(30., -40.), pos2(25., 50.), pos2(40., 0.)][..count]);
+            let shape = fork.shape(1., &mut Scratch::default());
+            assert!(matches!(shape,Shape::Vec(parts) if parts.len()==count+1));
+        }
+    }
+    #[test]
     fn fan_density_tracks_physical_chord_error_and_fringe() {
         let density = |ppp| {
-            let Shape::Mesh(mesh) = trunk(
-                Pos2::ZERO,
-                pos2(600., 0.),
-                Stroke::new(240., Color32::WHITE),
-                ppp,
-                &mut Scratch::default(),
-            ) else {
+            let mut fork = Fork::new(Pos2::ZERO, Stroke::new(240., Color32::WHITE));
+            fork.stem = Some(pos2(600., 0.));
+            let Shape::Mesh(mesh) = fork.shape(ppp, &mut Scratch::default()) else {
                 panic!()
             };
             mesh.vertices.len()
@@ -427,6 +458,46 @@ mod tests {
             &palette,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn tee_requires_plain_ink_and_no_endpoint_clearance() {
+        let mut base = ink();
+        base.cap = StrokeCap::Round;
+        base.start_color = Color32::from_rgba_unmultiplied(10, 20, 30, 128);
+        let fast = super::super::edges::can_paint_tee;
+        assert!(fast(&base));
+        for i in 0..6 {
+            let mut custom = base;
+            match i {
+                0 => custom.halo = Some(EdgeHalo::new(Color32::WHITE)),
+                1 => custom.source_backoff_px = 1.,
+                2 => custom.target_backoff_px = 1.,
+                3 => custom.source_marker = EdgeMarkerKind::Circle,
+                4 => custom.target_marker = EdgeMarkerKind::Arrow,
+                _ => custom.target_marker_backoff_px = 1.,
+            }
+            assert!(!fast(&custom));
+        }
+    }
+    #[test]
+    fn junction_cap_only_flattens_the_translucent_matching_start() {
+        let mut leg = ink();
+        leg.start_color = Color32::from_rgba_unmultiplied(10, 20, 30, 128);
+        leg.shared_leg = true;
+        let round = [StrokeCap::Round; 2];
+        assert_eq!(junction_caps(&leg, 0., round), round);
+        leg.matching_junction = true;
+        assert_eq!(
+            junction_caps(&leg, 0., round),
+            [StrokeCap::Butt, StrokeCap::Round]
+        );
+        assert_eq!(junction_caps(&leg, 5., round), round);
+        leg.role_multiplier = 1.2;
+        assert_eq!(junction_caps(&leg, 0., round), round);
+        leg.role_multiplier = 1.;
+        leg.halo = Some(EdgeHalo::new(Color32::WHITE));
+        assert_eq!(junction_caps(&leg, 0., round), round);
     }
 
     fn draw(points: &[Pos2], clip: Rect, ink: &ResolvedEdgeInk<Color32>) -> Vec<Shape> {

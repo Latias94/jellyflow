@@ -348,7 +348,7 @@ fn floating_anchors_disable_fork_trunks() {
         Some(BranchConnectorStyle::new().with_attachment(floating));
     let mut view = derived(&graph);
     let plan = view.build_edge_paint_plan_for_edges(&graph, &Default::default(), &[]);
-    assert!(plan.fork_trunks.is_empty());
+    assert!(plan.shared_trunks.is_empty());
     for child in [first, last] {
         assert!(
             view.structural_route(child)
@@ -359,7 +359,7 @@ fn floating_anchors_disable_fork_trunks() {
         assert!(
             plan.resting_edges
                 .iter()
-                .any(|item| item.target == child && !item.has_fork_trunk)
+                .any(|item| item.target == child && item.trunk_group.is_none())
         );
     }
 }

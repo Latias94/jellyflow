@@ -68,3 +68,6 @@ mod v017_blackbox_host;
 mod handle_craft;
 #[path = "core_contracts/v018_keymap.rs"]
 mod v018_keymap;
+
+#[path = "core_contracts/shared_trunks.rs"]
+mod shared_trunks;
