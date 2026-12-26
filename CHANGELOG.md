@@ -8,6 +8,41 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.20.0] - 2026-12-26
+
+Major architecture release unifying endpoint fan-out across authored and derived branches, adding organic shared trunks with continuous junction widths, introducing zero-allocation obstacle-aware overlay placement with docking fallbacks and tri-state offscreen indicators, and consolidating the cross-backend styling and SVG stroke pipeline across all six crates. See [ADR-0010](docs/adr/0010-v020-unified-routing-trunks-placement-and-styling.md) and the [v0.20 host recipes](docs/best-practices.md#v020-host-recipes).
+
+### Added
+
+- Exhaustive cardinal anchor resolution and unified peer fan-out (`FloatingStrategy::resolved_cardinal_side`, `EdgeAnchor::centered_cardinal_side`, `BranchAttachment::centered_cardinal_side`, `SideAnchorFanOutPolicy::SpreadPeers::max_span_ratio`, and `NodeConnectAnchorMode::Floating(FloatingStrategy)`), paired with `NodeLayoutItem::{branch_depth, root_branch}`, `TreeOptions::root_rank_gap`, `MindmapPolicy::root_rank_gap`, and `MindmapDensity::{Compact, Comfortable, Airy}` presets.
+- Organic shared trunks and continuous junction geometry (`EdgeRoute::OrganicTrunk`, `SharedTrunkPart::{ForkStemAndSpine, OrganicStem, OutlineRail}`, arena-backed `SharedTrunkPaintItem` via `EdgePaintPlan::{generation, trunk_commands, trunk_crossing_gaps}`, `ExitingTrunkItem`, `TrunkStyleAccumulator<C>`, steep aspect-ratio Bézier damping with non-backtracking controls on `OrganicTrunk` and `MindmapBranch`, and group-owned junction widths across GPUI, GPUI Kit, egui, and SVG).
+- Dual rectangle-subtraction primitives (`subtract_disjoint_rects_into` and `maximal_free_rects_into`), zero-allocation obstacle-aware overlay placement (`place_overlay_avoiding_obstacles`, `OverlayPlacementRequest`, `OverlayObstacle`, `OverlayObstacleKind`, `OverlayPlacementOutcome::{Floating, DockSuggested}`, `FramePlan::{place_anchored_overlay, place_selection_overlay_avoiding, place_node_hover_chrome_avoiding, place_edge_hover_action_avoiding}`, `PlacementScratch`, `EdgeCorridorCache`, `OverlayPlacementMemory`, and `CanvasEngine::{clamp_overlay_pos_with_scratch, place_popover_for_node_with_scratch, place_popover_at_point_with_scratch}`), external hull header helpers (`RoundedHull::top_left_anchor`, `semantic_zoom_size`, `AdornmentRole::GroupHeader`, `NodeAdornmentContext::hull_top_left`), and explicit tri-state offscreen indicator overrides (`IndicatorOverride::{Visible, Suppressed}`).
+- Core styling primitives and bridges (`Rgba8`, `SemanticPalette<Rgba8>` with dedicated `merge`, `lasso`, and `external_drop` tokens plus WCAG AAA high-contrast presets, grouped `CanvasPalette<C>`, `CanvasTheme::for_kit_theme` foreground-contrast mapping in `jellyflow-gpui-kit`, `EdgeEmphasisMode`, `EdgeStyle::merge_over_retained`, tri-state `LabelKnockout::{Inherit, Disabled, Padding}`, `MiniMapLayout` on `SceneSettings::minimap`, `DropPreviewStyle` + `DropPreviewFrameInputs`, `MinHitSizes`, `ContainerHullStyle<C>` + `ContainerHullOverride::{Inherit, Hide, Style}`, frame-local `NodeChromeHint` + `concentric_radius_for_rect`, `SummaryBracketShape::{CurlyBrace, SquareBracket, StraightBar}` with optional `BranchSummary::shape`, `OffscreenIndicatorStyle`, `CanvasBackground::legacy_dots`, `ThemeGridKind::Cross`, and `MindmapTheme::{to_canvas_palette, to_canvas_background, to_edge_style, to_edge_style_with_index}`).
+- Built-in default edge-label renderer in `jellyflow-egui` (with `CanvasAppearance::default_edge_labels` opt-out across GPUI and egui) and full SVG stroke parity in `export.rs` (visible-window modular dashes, arc-length `Halo` cuts and gradient bands, `EdgeCrossingPolicy::{Off, Gap, Bridge, Halo}`, `ExportScope::Selection` trunk re-aggregation, dashed convex `ContainerHullStyle` hulls, and mutually exclusive major/minor `CanvasBackground` patterns).
+
+### Changed
+
+- Two-stage unified `ViewEdgeId` peer fan-out now distributes authored and derived structural edges together on shared sides (including live drag and resize previews) after resolving shared stems, while preserving `root_rank_gap` during local mindmap reflows.
+- Adapters place measured chrome sequentially (`EdgeLabelPass`, selection overlay, node hover chrome, edge hover action, and offscreen indicators) before publishing `FrameHits`, avoiding cards, container headers, `GroupHeader` adornments, HUD occluders, minimaps, resize bands, handles, active inline editors, and bounded edge corridors; `CanvasEngine` out-of-frame popover and multi-panel fit helpers now avoid all `engine.occluders()` and minimaps and rank constrained fits by actual visibility inside free areas.
+- `jellyflow-mindmap::ThemeColor` is now a type alias for `jellyflow::Rgba8` (preserving `{r, g, b, a}` JSON wire compatibility with `v0_14_theme.json`), `SceneSettings::minimap` resolves explicit nested fields first before falling back to legacy flat minimap fields, and `jellyflow-gpui` retains `CanvasTheme::default()` as `light()` while `jellyflow-egui` retains `dark()`.
+- Refactored the `study-canvas`, `shader-graph`, and `egui-studio` showcases onto the unified v0.20 styling APIs with branch-harmonized chapter frames, centered hero root pills, balanced fan-out, and compiled v0.20 recipes in `docs/best-practices.md`.
+
+### Fixed
+
+- Fixed `SideAnchorFanOutPolicy::balanced()` silently skipping `FloatingStrategy::HorizontalAuto` and `FloatingStrategy::VerticalAuto` edges so multi-branch freeform connectors fan out cleanly instead of stacking on one midpoint.
+- Fixed `NodeConnectHandleRolePolicy::AvoidBranchAxes` missing the bottom-to-left outline turn and single-wing `Bilateral` roots, fixed nested `BranchLayoutMode::Radial` losing inherited tree direction across layout/navigation/reflow, enforced `structural_branch_selectable` consistently on `SelectAll`, and kept standalone focused cards at `branch_depth: None`.
+- Fixed `resolve_edge_ink` enabling gradient paths when start and target colors are identical, fixed `jellyflow-egui` `MergeInto`, `Lasso`, and light-surface external drop colors, and eliminated double-thickening of selected and hovered wires in `shader-graph` and `egui-studio`.
+- Fixed `Compact` LOD hover chrome hit/paint divergence between GPUI and egui, fixed `Suppressed` offscreen indicators reverting to invisible clickable hits across `CanvasEngine::sync`, and removed manual toolbar offset shims from `study-canvas` and `shader-graph`.
+
+### Breaking Changes
+
+- Unified edge styling onto one `EdgeStyleResolver` taking `#[derive(Clone, Copy)] EdgeStyleTarget<'a>` (`Edge { item, role }`, `SharedTrunk`, `ExitingEdge`, `ExitingTrunk`, `SummaryBracket`, `ConnectionPreview`); removed `EdgeVisualStyleResolver` and the duplicate `attach_target` field.
+- Replaced flat `CanvasTheme` structs with grouped `CanvasPalette<C>` wrapped in local `CanvasTheme` newtypes (`Deref<Target = CanvasPalette<NativeColor>>`; borrow themes and appearances instead of copying), embedded `OverlayRenderHints` in `CanvasChromeStyle::overlay`, and replaced legacy `CanvasAppearance::{grid, grid_spacing}` with a single `background: CanvasBackground` (migrate with `CanvasBackground::legacy_dots(spacing)`).
+- Made `SceneSettings::minimap: MiniMapLayout` the single geometric source of truth across GPUI, GPUI Kit, and egui (removing `egui` `CanvasAppearance::minimap`), aligned `CanvasAppearance` fields (`edge_width`, `edge_emphasis`, `drop_preview`, `minimap_style`, `hull_style`, `indicator_style`, `default_edge_labels`, and `min_hit_sizes` defaulting to `MinHitSizes::ZERO`), and split `DropPreviewOptions` into `DropPreviewStyle` plus `DropPreviewFrameInputs`.
+- Upgraded label knockout and container hull callbacks to explicit tri-state `LabelKnockout::{Inherit, Disabled, Padding}` and `ContainerHullOverride::{Inherit, Hide, Style}`, and changed `FramePlan::place_*_avoiding` overlay helpers to return `OverlayPlacementOutcome::{Floating, DockSuggested}`.
+
+---
+
 ## [0.19.2] - 2026-12-25
 
 SemVer-compatible hardening, performance, and cross-adapter parity release across all six crates: large-scene zero-allocation closure, bounded crossing detection and early-exit `GraphSource` traversal, separated host-projection vs fold-compaction ownership with unified coordinate-lock guards, safer guarded history and clipboard isolation, and critical GPUI/GPUI Kit/egui focus, IME, deadlock, and accessibility fixes.
@@ -660,7 +695,8 @@ Initial public release establishing the headless graph engine, adapter boundary,
 
 ---
 
-[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.19.2...HEAD
+[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/Latias94/jellyflow/compare/v0.19.2...v0.20.0
 [0.19.2]: https://github.com/Latias94/jellyflow/compare/v0.19.1...v0.19.2
 [0.19.1]: https://github.com/Latias94/jellyflow/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/Latias94/jellyflow/compare/v0.18.0...v0.19.0

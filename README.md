@@ -14,6 +14,15 @@ Jellyflow is a synchronous, renderer-agnostic Rust engine for **spatial graph ca
 
 ![Jellyflow Multi-Paradigm Spatial Canvas Engine — Extraction Tree, Bidirectional Knowledge Graph, Academic Genealogy Timeline, and PBR Shader Graph](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/jellyflow-hero.png)
 
+## What's new in v0.20.0
+
+- **Unified anchor fan-out, branch context & mindmap density**: Exhaustive `FloatingStrategy::resolved_cardinal_side` fixes `HorizontalAuto`/`VerticalAuto` fan-out and spreads authored and derived `ViewEdgeId` peers together; `NodeLayoutItem::{branch_depth, root_branch}`, `TreeOptions::root_rank_gap`, and `MindmapDensity::{Compact, Comfortable, Airy}` keep mindmaps balanced across full solves and local reflows.
+- **Organic shared trunks & C⁰ junction width continuity**: `EdgeRoute::OrganicTrunk` and arena-backed `SharedTrunkPaintItem` render tapered multi-branch stems with group-owned junction widths, steep-aspect Bézier damping, `TrunkStyleAccumulator<C>`, crossings, and per-group exit ghosts identically across GPUI, GPUI Kit, egui, and SVG.
+- **Zero-alloc obstacle-aware placement & tri-state indicators**: Split `subtract_disjoint_rects_into` from `maximal_free_rects_into`, upgrade `CanvasEngine` out-of-frame popovers/fits to avoid all occluders and minimaps, add `FramePlan::place_anchored_overlay` (`OverlayPlacementOutcome::DockSuggested`, bounded `EdgeCorridorCache`, anchor-attached hysteresis, `RoundedHull::top_left_anchor`, `AdornmentRole::GroupHeader`), and enforce tri-state `IndicatorOverride::{Visible, Suppressed}`.
+- **Unified styling system & full SVG stroke parity**: Core `Rgba8` (`ThemeColor = Rgba8`), `SemanticPalette` (with AAA high-contrast presets), grouped `CanvasPalette<C>` wrapped in adapter `CanvasTheme` newtypes (`light()` on GPUI, `dark()` on egui, real `gpui-kit` token mapping), one `Copy` `EdgeStyleTarget<'a>` / `EdgeStyleResolver` + `EdgeEmphasisMode`, `SceneSettings::minimap` SSOT, `CanvasBackground`, `ContainerHullOverride`, frame-local `NodeChromeHint` concentric corners, `SummaryBracketShape`, built-in `jellyflow-egui` edge labels, and modular-dash / arc-length-Halo / gradient-band SVG export.
+
+[Host recipes](docs/best-practices.md#v020-host-recipes) · [Architecture decisions](docs/adr/0010-v020-unified-routing-trunks-placement-and-styling.md) · [Full changelog](CHANGELOG.md#0200---2026-12-26)
+
 ## What's new in v0.19
 
 - **Large-scene zero-alloc closure, projection lock guards & adapter hardening (`v0.19.2`)**: Eliminated >200-node driftsort allocations and bounded crossing work (`O(E^2 * S^2)` guard) with dyn-compatible early-exit `GraphSource::try_for_each_*`; separated host projections from fold compaction with pane/lock-rev write guards across `jellyflow-layout` and `jellyflow-mindmap`; added `GraphStore::for_profile` edge defaults; hardened guarded history & cross-document clipboard isolation; and fixed egui `KeyResolver` deadlock, multi-viewport IME teardown, GPUI `on_focus_out` child-editor focus, and full cross-adapter SVG/a11y parity.
