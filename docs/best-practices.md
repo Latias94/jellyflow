@@ -2,7 +2,7 @@
 
 Jellyflow is a synchronous, renderer-agnostic Rust engine for **spatial knowledge workspaces, mindmaps, swimlane timelines, compound DAGs, and typed-port node-graph editors**. One headless document and interaction engine powers native official `gpui 0.3`, `gpui-kit 1.1`, `egui 0.38` (desktop & WebAssembly), or custom renderers.
 
-Start with the [v0.20 host recipes](#v020-host-recipes) for routing, placement and styling. For the full integration, follow the [frame loop and motion pipeline](#v018-host-recipes), check [custom renderer primitives & SWR caching](#3-custom-renderers-shared-paintstroke-primitives--swr-raster-caching), wire [projected views & mindmaps](#4-projected-views-layout-solvers--mindmaps) or [adapter recipes](#5-interaction-tactile-craft-keymaps--adapter-recipes-egui--gpui--gpui-kit), and consult [controlled stores & remote sync](#v017-host-recipes) for split-pane apps. Read [ADR-0009](adr/0009-v018-zero-alloc-render-primitives-and-tactile-craft.md) and [ADR-0008](adr/0008-v017-production-host-seams.md) for the ownership decisions.
+Start with the [v0.20 host recipes](#v020-host-recipes) for routing, placement and styling or the [v0.21 parity recipes](#cross-platform--headless-parity-recipes) for custom renderers, touch and headless editing. For the full integration, follow the [frame loop and motion pipeline](#v018-host-recipes), check [custom renderer primitives & SWR caching](#3-custom-renderers-shared-paintstroke-primitives--swr-raster-caching), wire [projected views & mindmaps](#4-projected-views-layout-solvers--mindmaps) or [adapter recipes](#5-interaction-tactile-craft-keymaps--adapter-recipes-egui--gpui--gpui-kit), and consult [controlled stores & remote sync](#v017-host-recipes) for split-pane apps. Read [ADR-0009](adr/0009-v018-zero-alloc-render-primitives-and-tactile-craft.md) and [ADR-0008](adr/0008-v017-production-host-seams.md) for the ownership decisions.
 
 ---
 
@@ -115,15 +115,17 @@ Start with `CanvasPalette::from_semantic(SemanticPalette::light())` or take the 
 
 ```rust
 use jellyflow::*;
-use jellyflow_mindmap::MindmapTheme;
+use jellyflow_mindmap::{MindmapTheme, document_root_branch_indices};
 
 fn export_topics(source: &Graph, view: &CanvasView, theme: &MindmapTheme) -> String {
+    let indices = document_root_branch_indices(source);
     let palette = theme.to_canvas_palette();
     let options = SvgExportOptions::default()
+        .with_label_knockout_scope(LabelKnockoutScope::AllIntersectingInk)
         .with_edge_crossings(EdgeCrossingPolicy::subtle())
         .with_canvas_background(theme.to_canvas_background());
     let resolve = |target: EdgeStyleTarget<'_>| {
-        let mut ink = theme.to_edge_style(target, 2.);
+        let mut ink = theme.to_edge_style_with_index(target, 2., |id| indices.get(&id).copied());
         if let EdgeStyleTarget::Edge { item, role } = target
             && item.proxied
             && role != EdgeVisualRole::Selected
@@ -143,6 +145,59 @@ fn export_topics(source: &Graph, view: &CanvasView, theme: &MindmapTheme) -> Str
 - **Labels and hulls** — `LabelKnockout::Inherit` preserves retained padding, `Padding(px)` sets it and `Disabled` clears it. Use `with_label_knockout` or `without_label_knockout`. `ContainerHullOverride::Inherit` uses the global hull style, `Hide` suppresses it and `Style(style)` replaces it. `BranchSummary::with_shape` overrides the scene bracket for one summary.
 - **Scene and appearance** — Set `profile.scene.minimap.placement` and other geometry on `SceneSettings::minimap` (`MiniMapLayout`). Tune edge work with `minimap_show_edges` and `minimap_max_edges` on the appearance, paint with `minimap_style`, and choose one `CanvasBackground` via `with_background`. `CanvasBackground::legacy_dots(28.)` preserves zoom-reactive dots. Configure `drop_preview` separately from `chrome.overlay` and `indicator_style`.
 - **Native hit areas** — `min_hit_sizes` starts at `MinHitSizes::ZERO`. On both adapters, `with_comfortable_hit_targets()` sets 28 × 28 logical units for labels, adornments and host parts. The core constant `MinHitSizes::COMFORTABLE` sets 24 × 24. Set `with_min_hit_sizes` to tune them independently. Both adapters enable `default_edge_labels`. In egui, provide `FlowCanvasCallbacks::edge_label` for custom content or use `with_default_edge_labels(false)` to disable the built-in renderer.
+
+---
+
+## Cross-platform & headless parity recipes
+
+The [v0.21 recipes](../crates/jellyflow-mindmap/tests/best_practices_v020.rs) exercise these paths with `cargo nextest run -p jellyflow-mindmap --test best_practices_v020 --all-features --locked`. See [ADR-0011](adr/0011-v021-cross-platform-parity-and-headless-ergonomics.md) for ownership and lifetime decisions.
+
+### Match native ink and SVG
+
+Build `document_root_branch_indices(source)` once per topology revision. Each root starts at zero across both wings. Share the lookup from `export_topics` with the live renderer. A rainbow theme sets `neutral_trunk` only when `SharedTrunkPaintItem::is_root_trunk()` is true. Leave nested trunks free to inherit the common color of their legs.
+
+Keep one `EdgeInkPlan<C>` per pane. For `Rgba8`, resolve the finished frame with the theme's canvas palette and the same branch indices.
+
+```rust
+let resolve = |target: EdgeStyleTarget<'_>| {
+    theme.to_edge_style_with_index(target, 2., |id| indices.get(&id).copied())
+};
+ink.resolve_frame_into(
+    &frame,
+    &palette.edges,
+    EdgeInkPlanOptions::default(),
+    |c, alpha| c.with_alpha_f32(f32::from(c.a) / 255. * alpha),
+    |c| c.a != 0,
+    resolve,
+);
+```
+
+Walk `EdgePaintPlan::draw_order()` from back to front. Use each index with the matching ink accessor, skipping `None`. Both bracket variants use `summary_bracket(i)`. Paint exits and the connection preview separately. Measured SVG labels default to `LabelKnockoutScope::AllIntersectingInk`, including trunks and brackets. Use `SvgExportOptions::with_label_knockout_scope` with `LabelKnockoutScope::OwnEdge` to cut only the owning authored edge.
+
+| Renderer task | Recipe |
+| --- | --- |
+| Bridge a crossing | Call `build_bridge_path_into(commands, viewport, gaps, &mut walk, &mut bridge)`. Use `bridge` on `true` and the original canvas commands on `false`. |
+| Feather a halo | Start with sorted screen arc-length cuts. `prepare_crossing_fades_into(true, &mut cuts, &mut fades, &mut stops)` narrows cuts to their clear centers. Sample `crossing_coverage(&fades, distance)` at the stops and along the stroke. |
+| Fill a tapered stroke | `tapered_stroke_outlines(commands, 6., 2.)` collects round-capped polygons at unit zoom and zero pan. For live zoom, call `walk_tapered_stroke_outlines_into` with the viewport, pixel widths, cap, reusable `StrokeWalkScratch`, `RibbonScratch` and outline buffer. Fill each screen-space polygon in the callback. |
+| Hand off an async, FFI or mobile snapshot | Call `FramePlan::detach` on the finished frame or `EdgePaintPlan::detach` on an edge-only copy with the producing `engine.view()`. Publish on `true`. On `false` retry missing routes against the matching view or rebuild. Read `plan.path_detached(item)` from the retained plan and keep it alive while consuming borrowed commands. |
+
+### Size cards and place underlines before native measurement
+
+Set the pane default with `engine.set_default_node_size(&source, size)`. Author `NodeSizing::auto().with_fallback(CanvasSize::new(160., 80.))` on a card. With only height measured, `sizing.resolve_axes([None, Some(48.)], size)` gives 160 × 48. Capture `LayoutGeometry::from_view` after synchronization. `Port::with_fallback_ratio(0.25)` places an unmeasured port a quarter of the way from the top or left of its side.
+
+Use `BranchAttachment::bottom_underline_ratio(1, 0.75).with_inset_px(3.)` for a baseline three canvas units above the 75% mark. Read `attachment.underline_y(rect)` in canvas space. For a card renderer, pass `&style`, `item.has_structural_underline`, `item.screen_rect()`, zoom and the optional attachment override to `MindmapTheme::resolve_fallback_underline`. Draw the returned `ResolvedUnderline` once using its screen endpoints, width, color and cap. `None` leaves the card clear of extra ink.
+
+### Translate touch and fit the destination
+
+Start with `CanvasProfile::mindmap().with_touch_defaults()`. Tune `GestureSettings` through `profile.gestures.double_click_timeout_secs` and `double_click_slop_px` in seconds and logical pixels. Keep a `TouchGestureTranslator` per pane and dispatch the populated slots of `translate(TouchId(id), phase, pos, size, time_secs)` in order. The second contact cancels the pointer before pinch start. Lifting the remaining finger ends the sequence silently.
+
+Use `engine.fit_content_avoiding_panel_with_geometry(&store, size, None, 24., None, FitGeometry::Resting)` to frame synchronized destinations, including pane projections, during a drag or animation.
+
+### Preview and commit an external topic
+
+1. For an external child or non-root sibling, create a `PendingNodeSpec` and call `with_fallback_from_hint()` when the estimate should persist. Pass it to `plan_ghost_slot_with_spec(&store, engine.view(), &policy, &preview, &[], Some(&spec), &mut scratch)` and reuse it for insertion. The returned positions cover existing topics.
+2. For a container, choose `MindmapPolicy::with_container_drop_placement`. `ContainerDropPlacement::ClampToRelease` clamps the release by default. `PreserveProvidedPosition` keeps a finite document anchor supplied to `try_plan_external_mindmap_drop_with_position` or by the node factory before container fitting.
+3. For a factory-backed command such as `MindmapCommand::InsertChild`, capture `geometry` from the synchronized pane. Call `apply_mindmap_command_to_engine(&mut engine, &mut store, &policy, &geometry, &mut scratch, &command, make_node, false)`. Handle planning errors, check `report.apply_outcome` for rejection and deliver `report.effects.committed_receipts()` in order.
 
 ---
 
@@ -487,7 +542,7 @@ Keep `profile.drop.orientation` synchronized with the active layout mode (`engin
 | `Radial` (whole layout) | 360° `Floating(RectIntersection)` radial curves; suppresses underlines and `ForkSpine` brackets | No (degrades to `Borderless`) |
 
 - Within a tree, nested `Radial` nodes inherit the effective tree direction. `AvoidBranchAxes` uses actual connector sides, including the outline rail. Derived selection follows `GraphPolicy::default_selectable` even for `SelectAll`.
-- Use `MindmapPolicy::layout` (`MindmapLayout`, with `MindmapRadialOptions` for radial spacing owned solely by `MindmapPolicy.spacing`) and `MindmapPolicy::reflow` (`ReflowPolicy::{KeepRoot, KeepEditedNode, LocalSlackFirst}`). Destructure `let (style, _) = theme.resolve_node_style_in_layout(source, &mut cache, node_id, Some(policy.layout.branch_layout_mode()))` and use `style.fallback_underline_width_px(item.has_structural_underline)` so underlines degrade cleanly in `Radial`/`TopDown` without double-drawing.
+- Use `MindmapPolicy::layout` (`MindmapLayout`, with `MindmapRadialOptions` for radial spacing owned solely by `MindmapPolicy.spacing`) and `MindmapPolicy::reflow` (`ReflowPolicy::{KeepRoot, KeepEditedNode, LocalSlackFirst}`). Destructure `let (style, _) = theme.resolve_node_style_in_layout(source, &mut cache, node_id, Some(policy.layout.branch_layout_mode()))` and pass the style to [`theme.resolve_fallback_underline`](#size-cards-and-place-underlines-before-native-measurement) to respect the active layout and structural stroke ownership.
 - **Multi-window tight-tree reflow**: Opt in to `ReflowPolicy::LocalSlackFirst` to absorb card growth in local sibling slack; inspect `plan.reflow_impact.max_displacement_screen_px(zoom)` and call `compensate_world_shift` across sibling windows when needed.
 
 Never hand-roll two-pass fold or snapshot glue—use the four atomic `jellyflow-mindmap` operations:
