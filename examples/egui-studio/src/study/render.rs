@@ -292,7 +292,21 @@ impl StudyScene {
         };
         let mut preview =
             |store: &StudyStore, view: &CanvasView, drop: &DropPreview, roots: &[NodeId]| {
-                plan_ghost_slot(store, view, &policy, drop, roots, &mut self.layout_scratch)
+                let external = roots.is_empty().then(|| {
+                    let mut spec =
+                        jellyflow_mindmap::PendingNodeSpec::new(NodeId::new(), note_size);
+                    spec.sizing = drop::excerpt_sizing(note_size);
+                    spec
+                });
+                plan_ghost_slot_with_spec(
+                    store,
+                    view,
+                    &policy,
+                    drop,
+                    roots,
+                    external.as_ref(),
+                    &mut self.layout_scratch,
+                )
             };
         callbacks
             .on_drop_handler(&mut handler)

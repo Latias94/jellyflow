@@ -322,13 +322,31 @@ impl FlowCanvasState {
         padding: f32,
         transition: Option<ViewportTransition>,
     ) -> bool {
+        self.fit_content_avoiding_panel_with_geometry(
+            source,
+            panel,
+            padding,
+            transition,
+            jellyflow::FitGeometry::Presented,
+        )
+    }
+
+    /// Choose between presented and destination bounds while layout is moving.
+    pub fn fit_content_avoiding_panel_with_geometry<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        panel: Option<ViewRect>,
+        padding: f32,
+        transition: Option<ViewportTransition>,
+        geometry: jellyflow::FitGeometry,
+    ) -> bool {
         let Some(size) = self.camera_size() else {
             return false;
         };
         self.mutate_document(source, |state| {
-            state
-                .engine
-                .fit_content_avoiding_panel(source, size, panel, padding, transition)
+            state.engine.fit_content_avoiding_panel_with_geometry(
+                source, size, panel, padding, transition, geometry,
+            )
         })
     }
 

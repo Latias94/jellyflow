@@ -261,20 +261,12 @@ pub(crate) fn exiting(
     shapes.reserve(2 * frame.exiting_nodes.len());
     for item in &frame.exiting_nodes {
         let rect = projection.screen_rect(item.scaled_screen_rect());
-        let tint = if item.is_container {
-            theme.edges.structural
-        } else {
-            theme.interaction.accent
-        };
-        shapes.push(Shape::rect_filled(
-            rect,
-            6,
-            blend(theme.surface.card, tint, 0.12).gamma_multiply(item.opacity),
-        ));
+        let style = jellyflow::resolve_exiting_node_style(item, theme, |c, a| c.gamma_multiply(a));
+        shapes.push(Shape::rect_filled(rect, style.corner_radius_px, style.fill));
         shapes.push(Shape::rect_stroke(
             rect,
-            6,
-            Stroke::new(1.5, tint.gamma_multiply(item.opacity)),
+            style.corner_radius_px,
+            Stroke::new(style.border_width_px, style.border),
             StrokeKind::Inside,
         ));
     }
@@ -294,7 +286,8 @@ pub(crate) struct Indicator {
     representative: jellyflow::NodeId,
     rect: Rect,
     clip: Rect,
-    direction: Vec2,
+    arrow: [Pos2; 3],
+    caption_origin: Option<Pos2>,
     selected: bool,
     radius: f32,
     count: Option<std::sync::Arc<egui::Galley>>,
@@ -332,6 +325,10 @@ pub(crate) fn indicators<'a>(
         obstacles.clear();
         return visible.drain(..);
     }
+    let geometry = |item: &jellyflow::OffscreenIndicatorItem, count: Option<&egui::Galley>| {
+        let size = count.map(|g| ViewSize::new(g.size().x, g.size().y));
+        jellyflow::resolve_indicator_geometry(item, size, style, 1.)
+    };
     for item in raw {
         let count = (item.count > 1 || style.show_single_count).then(|| {
             painter.layout_no_wrap(
@@ -340,14 +337,7 @@ pub(crate) fn indicators<'a>(
                 Color32::PLACEHOLDER,
             )
         });
-        let text = count
-            .as_ref()
-            .map_or(Vec2::ZERO, |g| g.size() + vec2(5., 0.));
-        let size = ViewSize::new(
-            10. + text.x + 2. * style.padding_x_px.max(0.),
-            (text.y.max(10.) + 2. * style.padding_y_px.max(0.)).max(style.min_height_px),
-        );
-        measured.push(size);
+        measured.push(geometry(item, count.as_deref()).pill_rect.size);
         galleys.push(count);
     }
     frame.place_offscreen_indicators_with_hits_into(
@@ -370,12 +360,14 @@ pub(crate) fn indicators<'a>(
                     return None;
                 }
 
+                let geometry = geometry(&item, count.as_deref());
                 Some(Indicator {
                     item,
                     representative: item.representative,
                     rect,
                     clip,
-                    direction: vec2(item.direction.x, item.direction.y),
+                    arrow: geometry.arrow.map(|p| projection.screen(p)),
+                    caption_origin: geometry.caption_origin.map(|p| projection.screen(p)),
                     radius: style.corner_radius_px.max(0.),
                     selected: item.includes_selected,
                     count,
@@ -428,20 +420,9 @@ impl Indicator {
             Stroke::new(if hot || self.selected { 2. } else { 1. }, ink),
             StrokeKind::Inside,
         );
-        let extra = self.count.as_ref().map_or(0., |g| g.size().x + 5.);
-        let arrow = rect.center() - vec2(extra * 0.5, 0.);
-        let base = arrow - self.direction * 2.;
-        let wing = self.direction.rot90() * 4.;
-        painter.add(Shape::line(
-            vec![base + wing, arrow + self.direction * 3., base - wing],
-            Stroke::new(2., ink),
-        ));
-        if let Some(galley) = self.count {
-            painter.galley(
-                pos2(arrow.x + 10., arrow.y - galley.size().y * 0.5),
-                galley,
-                ink,
-            );
+        painter.add(Shape::line(self.arrow.to_vec(), Stroke::new(2., ink)));
+        if let (Some(galley), Some(origin)) = (self.count, self.caption_origin) {
+            painter.galley(origin, galley, ink);
         }
         // Core already owns pointer-up. Only synthetic clicks belong to this widget.
         (response.clicked() && !response.clicked_by(egui::PointerButton::Primary))

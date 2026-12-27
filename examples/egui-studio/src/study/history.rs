@@ -32,8 +32,7 @@ fn revision_delta(after: GraphRevisions, before: GraphRevisions) -> GraphRevisio
 }
 
 impl Edit {
-    // GraphStore exposes no stack depth. Each independent transaction advances one or
-    // more axes, and replay advances exactly the same axes, even for a mixed batch.
+    // Replay the same revision axes, including edits that span multiple transactions.
     fn replay(&self, store: &mut StudyStore, redo: bool) -> bool {
         let advance = if redo {
             GraphStore::redo

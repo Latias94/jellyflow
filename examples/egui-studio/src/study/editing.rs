@@ -2,7 +2,7 @@ use jellyflow::{ApplyOutcome, CanvasSize, EdgeRoute, GraphSource as _, NodeId, N
 use jellyflow_layout::LayoutGeometry;
 use jellyflow_mindmap::{
     CollectorTarget, CompactionOptions, MindmapCommand, MindmapKeyIntent, PendingNodeSpec,
-    apply_mindmap_command, navigate_branch, sync_fold_compaction, toggle_fold_compacted,
+    apply_mindmap_command_to_engine, navigate_branch, sync_fold_compaction, toggle_fold_compacted,
 };
 
 use super::{StudyCard, StudyScene};
@@ -195,68 +195,99 @@ impl StudyScene {
     }
 
     fn apply_edit(&mut self, command: MindmapCommand) -> bool {
-        let new_id = match &command {
-            MindmapCommand::WrapSelection {
-                parent: new_node, ..
-            }
-            | MindmapCommand::AddSummary { node: new_node, .. }
-            | MindmapCommand::InsertChild { new_node, .. }
-            | MindmapCommand::InsertSibling { new_node, .. } => Some(new_node.id),
-            _ => None,
-        };
-        let before = self.canvas.capture_layout_rect_snapshot(&self.store);
         let geometry = LayoutGeometry::sizes_from_view(self.canvas.engine.view());
         let policy = self.policy();
-        let result = apply_mindmap_command(
-            &mut self.store,
-            &policy,
-            &geometry,
-            &mut self.layout_scratch,
-            &command,
-            |spec| {
-                if self.topics {
-                    return StudyCard::topic(if spec.branch_summary.is_some() {
-                        "Summary"
-                    } else {
-                        "New topic"
-                    });
+        let result = self.canvas.with_engine_effects(|engine| {
+            let result = apply_mindmap_command_to_engine(
+                engine,
+                &mut self.store,
+                &policy,
+                &geometry,
+                &mut self.layout_scratch,
+                &command,
+                |spec| {
+                    if self.topics {
+                        return StudyCard::topic(if spec.branch_summary.is_some() {
+                            "Summary"
+                        } else {
+                            "New topic"
+                        });
+                    }
+                    let mut node = StudyCard::excerpt(self.spawn_counter + 1);
+                    if spec.branch_summary.is_some() {
+                        node.data.title = "Summary".into();
+                        node.data.citation.clear();
+                        node.data.tags.clear();
+                    }
+                    node
+                },
+                true,
+            );
+            let mut report = match result {
+                Ok(report) => report,
+                Err(error) => return (Err(error), Default::default()),
+            };
+            if matches!(report.apply_outcome, ApplyOutcome::Applied(_))
+                && let Some(id) = report.edit_target
+            {
+                // Studio keeps keyboard navigation active until an explicit rename.
+                if engine.editing_node() == Some(id) {
+                    report.effects.merge(engine.end_edit(
+                        jellyflow::EditEndReason::Host,
+                        jellyflow::EndEditFocusPolicy::Preserve,
+                        false,
+                    ));
                 }
-                let mut node = StudyCard::excerpt(self.spawn_counter + 1);
-                if spec.branch_summary.is_some() {
-                    node.data.title = "Summary".into();
-                    node.data.citation.clear();
-                    node.data.tags.clear();
-                }
-                node
-            },
-        );
-        match result {
-            Ok(ApplyOutcome::Applied(_)) => {
-                self.canvas.engine.sync(&self.store);
-                if let Some(id) = new_id {
-                    self.spawn_counter += 1;
-                    if let Some(parent) = self.store.node(id).and_then(|node| node.branch_parent)
-                        && self.canvas.engine.view().is_collapsed(parent)
-                    {
-                        self.canvas
-                            .set_view_collapsed(&self.store, parent, Some(false));
-                        if self.topics {
-                            self.changed_topic_folds.insert(parent);
+                // Receipt selection excludes descendants hidden by a pane-local fold.
+                if !engine.view().is_node_effectively_visible(id) {
+                    let focus = engine.focus_node_with(
+                        &self.store,
+                        id,
+                        jellyflow::FocusOptions::default()
+                            .with_allow_exit_focus_root(false)
+                            .with_select(true),
+                    );
+                    // Key dispatch records history before the next frame delivers these events.
+                    if self.topics {
+                        for event in &focus.events {
+                            if let jellyflow::CanvasEvent::NodeFoldToggled {
+                                node,
+                                view_local: true,
+                                ..
+                            } = event
+                            {
+                                self.changed_topic_folds.insert(*node);
+                            }
                         }
                     }
-                    self.canvas.select_node(&self.store, Some(id));
+                    report.effects.merge(focus);
+                }
+            }
+            (
+                Ok((report.apply_outcome, report.edit_target)),
+                report.effects,
+            )
+        });
+        match result {
+            Ok((ApplyOutcome::Applied(_), created)) => {
+                if let Some(id) = created {
+                    self.spawn_counter += 1;
                     if self.topics {
                         self.reveal_node(id, false);
                     }
                 }
-                self.reflow_from_snapshot(&before);
-                return true;
+                true
             }
-            Err(error) => self.status = error.to_string(),
-            Ok(ApplyOutcome::Rejected(error)) => self.status = error.to_string(),
-            _ => {}
+            Ok((ApplyOutcome::Rejected(error), _)) => {
+                self.status = error.to_string();
+                false
+            }
+            Ok(_) => false,
+            Err(error) => {
+                self.status = error.to_string();
+                false
+            }
         }
-        false
     }
 
     pub(crate) fn apply_key(&mut self, intent: MindmapKeyIntent) {

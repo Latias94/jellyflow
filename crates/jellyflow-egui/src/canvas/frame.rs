@@ -487,17 +487,12 @@ impl FlowCanvasState {
             frame,
         );
         // Resolve ink once so overlay placement uses the painted corridor widths.
-        let exit_shapes = edge_painter.exits(target, frame, callbacks);
-        let (edge_shapes, mut animated) = edge_painter.edges(
-            target,
-            overlays.engine.view(),
-            &frame.edge_plan,
-            &frame.presentation,
-            callbacks,
-            label_scratch,
-        );
+        edge_painter.resolve(target, frame, callbacks);
+        let exit_shapes = edge_painter.exits(frame);
+        let (edge_shapes, mut animated) =
+            edge_painter.edges(overlays.engine.view(), &frame.edge_plan, label_scratch);
         placement.set_clearances(
-            edge_painter.batch.corridor_half_width,
+            edge_painter.batch.ink_plan.corridor_half_width_px(),
             self.appearance.chrome.bend_handle_radius,
         );
         let chrome = overlays.measure_and_place_chrome(
@@ -526,7 +521,7 @@ impl FlowCanvasState {
         }
         painter.set(edge_slot, Shape::Vec(edge_shapes));
 
-        animated |= edge_painter.wire(&painter, target, &frame.presentation, callbacks);
+        animated |= edge_painter.wire(&painter, &frame.presentation);
         paint::interaction(
             &painter,
             projection,

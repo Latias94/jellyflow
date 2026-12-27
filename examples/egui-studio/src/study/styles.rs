@@ -1,5 +1,5 @@
 use super::*;
-use jellyflow_mindmap::{ResolvedNodeTheme, ThemeColor};
+use jellyflow_mindmap::{ResolvedNodeTheme, ResolvedUnderline, ThemeColor};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Preset {
@@ -12,15 +12,6 @@ pub(crate) enum Preset {
 }
 
 impl Preset {
-    pub(super) fn bracket_shape(self) -> jellyflow::SummaryBracketShape {
-        use jellyflow::SummaryBracketShape::*;
-        match self {
-            Self::Study => SquareBracket,
-            Self::OrgChart => StraightBar,
-            _ => CurlyBrace,
-        }
-    }
-
     pub(crate) const ALL: [Self; 6] = [
         Self::Organic,
         Self::Balanced,
@@ -155,8 +146,10 @@ pub(super) fn paint_flat_card(
     lod: NodeLod,
     accent: Color32,
     highlighted: bool,
-    underline: Option<f32>,
+    underline: Option<ResolvedUnderline>,
+    alpha: f32,
 ) {
+    let accent = accent.gamma_multiply(alpha);
     if lod == NodeLod::Overview {
         let height = rect.height().clamp(3.0, 8.0);
         let bar = Rect::from_center_size(rect.center(), vec2(rect.width().max(6.0), height));
@@ -171,10 +164,10 @@ pub(super) fn paint_flat_card(
         let marker = Rect::from_min_size(rect.min, vec2(2.5, rect.height().max(4.0)));
         painter.rect_filled(marker, 1, accent);
     }
-    if let Some(width) = underline {
+    if let Some(line) = underline {
         painter.line_segment(
-            [rect.left_bottom(), rect.right_bottom()],
-            Stroke::new(width, accent),
+            [line.start, line.end].map(|p| pos2(p.x, p.y)),
+            Stroke::new(line.width_px, color(line.color).gamma_multiply(alpha)),
         );
     }
 }

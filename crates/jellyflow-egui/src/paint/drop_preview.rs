@@ -50,6 +50,12 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
             });
         }
         build_drop_preview_primitives(frame, &appearance.drop_preview, &options, scene);
+        let branch_color = if matches!(drop.intent, DropIntent::AsChild { .. }) {
+            theme.drop.attach
+        } else {
+            theme.drop.insert
+        };
+        let mut outline = Vec::new();
         for &primitive in &scene.primitives {
             match primitive {
                 RingRect {
@@ -58,9 +64,6 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
                     width,
                 } => {
                     let (fill, color) = match drop.intent {
-                        DropIntent::AsChild { .. } => {
-                            (theme.drop.insert.gamma_multiply(0.12), theme.drop.insert)
-                        }
                         DropIntent::MergeInto { .. }
                             if appearance.drop_preview.double_merge_ring && width < 2. =>
                         {
@@ -72,7 +75,7 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
                         DropIntent::MergeInto { .. } => {
                             (theme.drop.merge_fill, theme.drop.merge_stroke)
                         }
-                        DropIntent::AttachToEdge { .. } => {
+                        DropIntent::AsChild { .. } | DropIntent::AttachToEdge { .. } => {
                             (theme.drop.attach.gamma_multiply(0.12), theme.drop.attach)
                         }
                         _ => (theme.drop.container_fill, theme.drop.container_stroke),
@@ -93,10 +96,10 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
                     end_radius,
                 } => {
                     let points = [start, end].map(|p| projection.screen(p));
-                    painter.line_segment(points, Stroke::new(width, theme.drop.insert));
+                    painter.line_segment(points, Stroke::new(width, branch_color));
                     for (point, radius) in points.into_iter().zip([start_radius, end_radius]) {
                         if radius > 0. {
-                            painter.circle_filled(point, radius, theme.drop.insert);
+                            painter.circle_filled(point, radius, branch_color);
                         }
                     }
                 }
@@ -122,7 +125,7 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
                             (Color32::TRANSPARENT, theme.surface.background)
                         }
                         DropIntent::SpliceEdge { .. } => (theme.surface.card, theme.drop.splice),
-                        _ => (theme.surface.card, theme.drop.insert),
+                        _ => (theme.surface.card, branch_color),
                     };
                     painter.circle(
                         projection.screen(center),
@@ -148,16 +151,12 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
                 } => {
                     let rect = projection.screen_rect(rect);
                     let (fill, width, color) = match (side, active) {
-                        (None, _) => (theme.surface.card, 1.5, theme.drop.insert),
-                        (_, true) => (
-                            theme.drop.insert.gamma_multiply(0.16),
-                            1.8,
-                            theme.drop.insert,
-                        ),
+                        (None, _) => (theme.surface.card, 1.5, branch_color),
+                        (_, true) => (branch_color.gamma_multiply(0.16), 1.8, branch_color),
                         (_, false) => (
                             theme.surface.card.gamma_multiply(0.9),
                             1.2,
-                            theme.drop.insert.gamma_multiply(0.55),
+                            branch_color.gamma_multiply(0.55),
                         ),
                     };
                     painter.rect(
@@ -199,7 +198,8 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
                         (theme.drop.container_fill, theme.drop.container_stroke)
                     };
                     painter.rect_filled(screen_rect, radius, fill);
-                    let points = rounded_rect_outline(screen_rect, radius);
+                    jellyflow::rounded_rect_outline_into(rect, radius, &mut outline);
+                    let points: Vec<_> = outline.iter().map(|&p| projection.screen(p)).collect();
                     super::interaction::dashed_line(
                         painter,
                         &points,
@@ -235,87 +235,98 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
     }
 }
 
-fn rounded_rect_outline(rect: Rect, radius: f32) -> Vec<Pos2> {
-    let max_r = (rect.width().min(rect.height()) * 0.5).max(0.0);
-    let r = if radius.is_finite() && max_r.is_finite() {
-        radius.clamp(0.0, max_r)
-    } else {
-        0.0
-    };
-    if r <= 0.5 {
-        return vec![
-            rect.left_top(),
-            rect.right_top(),
-            rect.right_bottom(),
-            rect.left_bottom(),
-            rect.left_top(),
-        ];
-    }
-    const STEPS: usize = 6;
-    let corners = [
-        (
-            pos2(rect.right() - r, rect.top() + r),
-            -std::f32::consts::FRAC_PI_2,
-            0.0,
-        ),
-        (
-            pos2(rect.right() - r, rect.bottom() - r),
-            0.0,
-            std::f32::consts::FRAC_PI_2,
-        ),
-        (
-            pos2(rect.left() + r, rect.bottom() - r),
-            std::f32::consts::FRAC_PI_2,
-            std::f32::consts::PI,
-        ),
-        (
-            pos2(rect.left() + r, rect.top() + r),
-            std::f32::consts::PI,
-            3.0 * std::f32::consts::FRAC_PI_2,
-        ),
-    ];
-    let mut points = Vec::<Pos2>::with_capacity(4 * (STEPS + 1) + 1);
-    for (center, start, end) in corners {
-        for i in 0..=STEPS {
-            let angle = start + (end - start) * (i as f32 / STEPS as f32);
-            let p = pos2(center.x + r * angle.cos(), center.y + r * angle.sin());
-            if points.last().is_none_or(|prev| prev.distance_sq(p) > 1e-4) {
-                points.push(p);
-            }
-        }
-    }
-    if let Some(&first) = points.first()
-        && points
-            .last()
-            .is_none_or(|prev| prev.distance_sq(first) > 1e-4)
-    {
-        points.push(first);
-    }
-    points
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn child_rings_badges_and_stubs_use_attach_but_sibling_lines_use_insert() {
+        use jellyflow::{BranchSide, CanvasRect, CanvasSize, DropPreview, Graph, NodeId};
+        let parent = NodeId::from_u64(1);
+        let bounds = CanvasRect::new(CanvasPoint::new(50., 60.), CanvasSize::new(80., 40.));
+        let mut appearance = CanvasAppearance::default();
+        appearance.theme.drop.attach = Color32::GOLD;
+        appearance.theme.drop.insert = Color32::BLUE;
+        let mut frame = FramePlan::default();
+        frame.viewport_size = ViewSize::new(400., 300.);
+        frame.drop_preview_opacity = 1.;
+        let child = DropPreview::new(
+            DropIntent::AsChild {
+                parent,
+                side: BranchSide::Right,
+            },
+            Some(parent),
+            Some(bounds),
+        );
+        let mut badge = child;
+        badge.badge_rect = Some(bounds);
+        let sibling = DropPreview::new(
+            DropIntent::InsertSibling {
+                side: None,
+                parent: Some(parent),
+                before_node: None,
+                after_node: None,
+                sibling_order: 0,
+                indicator_start: bounds.origin,
+                indicator_end: CanvasPoint::new(130., 60.),
+            },
+            None,
+            None,
+        );
+        let mut out = egui::Context::default().run_ui(Default::default(), |ui| {
+            let mut draw = |_: &mut egui::Ui, _: &Graph, _: &mut crate::NodeRenderContext<'_>| {};
+            for preview in [child, badge, sibling] {
+                frame.presentation.drop_preview = Some(preview);
+                paint(
+                    ui.painter(),
+                    Projection {
+                        rect: ui.max_rect(),
+                        viewport: frame.viewport,
+                    },
+                    &appearance,
+                    &frame,
+                    &Graph::new(),
+                    None,
+                    &mut Default::default(),
+                    &mut FlowCanvasCallbacks::new(&mut draw),
+                );
+            }
+        });
+        out.textures_delta.clear();
+        let mut lines = Vec::new();
+        let mut caps = Vec::new();
+        let mut rings = Vec::new();
+        for shape in out.shapes {
+            match shape.shape {
+                Shape::LineSegment { stroke, .. } => lines.push(stroke.color),
+                Shape::Circle(c) => caps.push(c.fill),
+                Shape::Rect(r) if r.stroke.width > 0. => rings.push(r.stroke.color),
+                _ => {}
+            }
+        }
+        assert_eq!(lines, [Color32::GOLD, Color32::BLUE]);
+        assert_eq!(caps, [Color32::GOLD, Color32::BLUE, Color32::BLUE]);
+        assert_eq!(rings, [Color32::GOLD; 3]);
+    }
+
+    #[test]
     fn rounded_rect_outline_guards_inverted_rects_nonfinite_radii_and_duplicate_closure() {
-        // Inverted rect (negative width/height) must not panic in clamp().
-        let inverted = Rect::from_min_max(pos2(40.0, 40.0), pos2(10.0, 20.0));
-        let pts = rounded_rect_outline(inverted, 8.0);
-        assert_eq!(pts.len(), 5);
-
-        // Non-finite radius or infinite rect falls back to sharp corners cleanly.
-        let normal = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(28.0, 28.0));
-        assert_eq!(rounded_rect_outline(normal, f32::NAN).len(), 5);
-        assert_eq!(rounded_rect_outline(Rect::EVERYTHING, 10.0).len(), 5);
-
-        // Circular rect (radius == half side) closes cleanly without duplicating the closing vertex.
-        let circle = rounded_rect_outline(normal, 14.0);
+        let mut circle = Vec::new();
+        let rect = |size| ViewRect::new(ViewPoint::default(), ViewSize::new(size, size));
+        for (bounds, radius) in [
+            (rect(-20.), 8.),
+            (rect(28.), f32::NAN),
+            (rect(f32::INFINITY), 10.),
+        ] {
+            jellyflow::rounded_rect_outline_into(bounds, radius, &mut circle);
+            assert_eq!(circle.len(), 5);
+        }
+        jellyflow::rounded_rect_outline_into(rect(28.), 14., &mut circle);
+        assert_eq!(circle.first(), circle.last());
         assert!(circle.len() > 8);
         let n = circle.len();
         assert!(
-            circle[n - 1].distance_sq(circle[n - 2]) > 1e-4,
+            circle[n - 1].distance_to(circle[n - 2]) > 0.01,
             "duplicate closing vertex at end of circular outline: {:?}",
             &circle[n - 2..]
         );

@@ -1,15 +1,18 @@
 use jellyflow::{
-    CanvasPoint, CanvasSize, ChangeBatch, CommitError, DropCommitOutcome, DropIntent, DropRequest,
-    GraphSource, MergeTopologyOptions, Node, NodeId, NodeSizing,
+    CanvasPoint, CanvasSize, CommitError, DropCommitOutcome, DropIntent, DropRequest, GraphSource,
+    MergeTopologyOptions, Node, NodeId, NodeSizing,
 };
 use jellyflow_layout::{LayoutGeometry, LayoutScratch};
-use jellyflow_mindmap::{
-    MindmapCommand, MindmapError, MindmapPolicy, handle_mindmap_drop, plan_mindmap_command,
-};
+use jellyflow_mindmap::{ContainerDropPlacement, MindmapError, MindmapPolicy, handle_mindmap_drop};
 
 use super::{StudyCard, StudyStore};
 
 pub(super) const EXCERPT: &str = "study-card";
+
+// The ghost and the unmeasured card must reserve the same space in the branch.
+pub(super) fn excerpt_sizing(size: CanvasSize) -> NodeSizing {
+    NodeSizing::fixed_width(size.width).with_fallback(size)
+}
 
 pub(super) fn commit_drop(
     store: &mut StudyStore,
@@ -155,7 +158,7 @@ pub(super) fn commit_drop(
             Ok(())
         },
         |_| {
-            let mut node = StudyCard::excerpt(note_number);
+            let mut node = StudyCard::excerpt(note_number).with_sizing(excerpt_sizing(note_size));
             if let Some(pos) = root_pos {
                 node.pos = pos;
             }
@@ -168,7 +171,7 @@ fn append_excerpt_to_frame(
     store: &mut StudyStore,
     policy: &MindmapPolicy,
     geometry: &LayoutGeometry,
-    mut request: DropRequest,
+    request: DropRequest,
     container: NodeId,
     note_number: u32,
 ) -> DropCommitOutcome {
@@ -194,28 +197,18 @@ fn append_excerpt_to_frame(
     });
     let mut node = StudyCard::excerpt(note_number).with_sizing(NodeSizing::fixed_width(215.0));
     node.pos = next_slot.unwrap_or_else(|| frame.pos + CanvasPoint::new(24.0, 42.0));
-    request.drag_roots = vec![node.id];
-    request.drag_delta = CanvasPoint::default();
-    // The caller validated the stamps. The transaction applies the remaining edits with the frame fit.
-    request.default_batch = ChangeBatch::new(request.default_batch.changes);
-    let result = store.try_transaction_receipt(|tx| {
-        tx.add_node_with_ports(node, [])?;
-        let plan = plan_mindmap_command(
-            &tx.as_source(),
-            policy,
-            geometry,
-            &mut LayoutScratch::default(),
-            &MindmapCommand::Drop(request),
-        )?;
-        tx.apply_changes(&plan.changes)?;
-        Ok::<_, MindmapError>(())
-    });
-    match result {
-        Ok(outcome) => DropCommitOutcome::from_apply(outcome, true),
-        Err(MindmapError::Commit(error)) => DropCommitOutcome::Rejected(error),
-        Err(MindmapError::Store(error)) => DropCommitOutcome::Rejected(error.into()),
-        Err(error) => DropCommitOutcome::Rejected(CommitError::Validation(error.to_string())),
-    }
+    let policy = policy
+        .clone()
+        .with_container_drop_placement(ContainerDropPlacement::PreserveProvidedPosition);
+    handle_mindmap_drop(
+        store,
+        &policy,
+        geometry,
+        &mut LayoutScratch::default(),
+        request,
+        |_, _| Err(MindmapError::Invalid("Expected a frame drop.")),
+        |_| Some(node),
+    )
 }
 
 fn merge_card(merged: &mut StudyCard, incoming: StudyCard) {

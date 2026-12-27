@@ -245,26 +245,14 @@ impl ShaderScene {
             if let ShaderKind::Reroute(ty) = data.kind {
                 let d = (18.0 * zoom).max(10.0);
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(d), Sense::hover());
-                let reroute_id = nc.item.id;
-                let ports: Vec<(PortId, HandlePosition)> = g
-                    .ports
-                    .values()
-                    .filter(|p| p.node == reroute_id)
-                    .map(|p| {
-                        (
-                            p.id,
-                            if p.direction == PortDirection::In {
-                                HandlePosition::Left
-                            } else {
-                                HandlePosition::Right
-                            },
-                        )
-                    })
-                    .collect();
                 let mut hovered = false;
-                for (pid, side) in ports {
-                    hovered |= nc.is_port_hovered(pid);
-                    nc.track_port(ui, pid, side, rect);
+                for port in store.node_ports(nc.item.id) {
+                    let side = match port.direction {
+                        PortDirection::In => HandlePosition::Left,
+                        PortDirection::Out => HandlePosition::Right,
+                    };
+                    hovered |= nc.is_port_hovered(port.id);
+                    nc.track_port(ui, port.id, side, rect);
                 }
                 ui.painter().circle(
                     rect.center(),
@@ -322,20 +310,12 @@ impl ShaderScene {
                         );
                 }
                 NodeLod::Full => {
-                    let mut inputs: Vec<(u16, PortId, String, PortType)> = Vec::new();
-                    let mut outputs: Vec<(u16, PortId, String, PortType)> = Vec::new();
-                    for p in g.ports.values().filter(|p| p.node == nc.item.id) {
-                        match p.direction {
-                            PortDirection::In => {
-                                inputs.push((p.data.slot, p.id, p.data.label.clone(), p.data.ty))
-                            }
-                            PortDirection::Out => {
-                                outputs.push((p.data.slot, p.id, p.data.label.clone(), p.data.ty))
-                            }
-                        }
+                    let (mut inputs, mut outputs): (Vec<_>, Vec<_>) = store
+                        .node_ports(nc.item.id)
+                        .partition(|p| p.direction == PortDirection::In);
+                    for ports in [&mut inputs, &mut outputs] {
+                        ports.sort_unstable_by_key(|p| (p.data.slot, p.id));
                     }
-                    inputs.sort_by_key(|&(slot, pid, _, _)| (slot, pid));
-                    outputs.sort_by_key(|&(slot, pid, _, _)| (slot, pid));
 
                     let w = nc.item.screen_size.width.max(150.0 * zoom);
                     let border = if nc.item.selected {
@@ -437,13 +417,13 @@ impl ShaderScene {
                             let rows = inputs.len().max(outputs.len());
                             for row in 0..rows {
                                 ui.horizontal(|ui| {
-                                    if let Some(&(_, pid, ref lbl, ty)) = inputs.get(row) {
+                                    if let Some(port) = inputs.get(row) {
                                         paint_socket(
                                             ui,
                                             nc,
-                                            pid,
-                                            lbl,
-                                            ty,
+                                            port.id,
+                                            &port.data.label,
+                                            port.data.ty,
                                             HandlePosition::Left,
                                             zoom,
                                             alpha,
@@ -452,13 +432,13 @@ impl ShaderScene {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if let Some(&(_, pid, ref lbl, ty)) = outputs.get(row) {
+                                            if let Some(port) = outputs.get(row) {
                                                 paint_socket(
                                                     ui,
                                                     nc,
-                                                    pid,
-                                                    lbl,
-                                                    ty,
+                                                    port.id,
+                                                    &port.data.label,
+                                                    port.data.ty,
                                                     HandlePosition::Right,
                                                     zoom,
                                                     alpha,
@@ -483,48 +463,28 @@ impl ShaderScene {
         };
 
         let mut edge_style = |store: &ShaderStore, target: EdgeStyleTarget| {
-            let g = store.graph();
-            match target {
-                EdgeStyleTarget::Edge { item, .. } => {
-                    let Some(id) = item.authored_edge() else {
-                        return EdgeStyle::default();
-                    };
-                    let Some(e) = g.edges.get(&id) else {
-                        return EdgeStyle::default();
-                    };
-                    let s_ty = match e.source_anchor {
-                        EdgeAnchor::Port(pid) => g.ports.get(&pid).map(|p| p.data.ty),
-                        _ => None,
-                    };
-                    let t_ty = match e.target_anchor {
-                        EdgeAnchor::Port(pid) => g.ports.get(&pid).map(|p| p.data.ty),
-                        _ => None,
-                    };
-                    let mut st = match (s_ty, t_ty) {
-                        (Some(s), Some(t)) if s != t => {
-                            EdgeStyle::default().with_gradient(s.color(), t.color())
-                        }
-                        (Some(s), _) => EdgeStyle::default().with_color(s.color()),
-                        (None, Some(t)) => EdgeStyle::default().with_color(t.color()),
-                        _ => EdgeStyle::default(),
-                    };
-                    st = st.with_width(2.2);
-                    if animate_flow {
-                        st = st.with_dash(10.0, 6.0).with_animated(true).with_speed(46.0);
-                    }
-                    st
-                }
-                EdgeStyleTarget::ConnectionPreview { source_port, .. } => {
-                    let mut st = EdgeStyle::default().with_width(2.6);
-                    if let Some(pid) = source_port
-                        && let Some(p) = g.ports.get(&pid)
-                    {
-                        st = st.with_color(p.data.ty.color());
-                    }
-                    st
-                }
-                _ => EdgeStyle::default(),
+            let Some((source, destination)) = target.ports(store) else {
+                return EdgeStyle::default();
+            };
+            let port_type = |id| store.graph().ports.get(&id).map(|p| p.data.ty);
+            let from = source.and_then(port_type);
+            if target.preview_ports().is_some() {
+                let preview = EdgeStyle::default().with_width(2.6);
+                return from.map_or(preview, |ty| preview.with_color(ty.color()));
             }
+            let mut style = EdgeStyle::default().with_width(2.2);
+            style = match (from, destination.and_then(port_type)) {
+                (Some(a), Some(b)) if a != b => style.with_gradient(a.color(), b.color()),
+                (Some(ty), _) | (_, Some(ty)) => style.with_color(ty.color()),
+                _ => style,
+            };
+            if animate_flow {
+                style = style
+                    .with_dash(10.0, 6.0)
+                    .with_animated(true)
+                    .with_speed(46.0);
+            }
+            style
         };
 
         let mut minimap_style = |store: &ShaderStore, target: MiniMapNodeTarget| {

@@ -17,21 +17,19 @@ use egui::{
     Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2,
 };
 use jellyflow::{
-    CanvasPoint, CanvasView, DropIntent, EdgeFlattenOptions, EdgeInkInput, EdgeInkPalette,
-    EdgeMarkerKind, EdgePaintPlan, FramePlan, GraphSource, GridOctave, HitTarget,
-    InteractionPresentation, MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES, MiniMapScene, NodeEmphasis,
-    PathCommand, ResolvedEdgeInk, TrunkStyleAccumulator, ViewPoint, ViewRect, ViewSize,
-    ViewportTransform, resolve_edge_ink, sanitize_dash_pattern_min,
+    CanvasPoint, CanvasView, DropIntent, EdgeFlattenOptions, EdgeMarkerKind, EdgePaintPlan,
+    FramePlan, GraphSource, GridOctave, HitTarget, InteractionPresentation, MAX_STROKE_WIDTH_PX,
+    MAX_VISIBLE_DASHES, MiniMapScene, NodeEmphasis, PathCommand, ResolvedEdgeInk, ViewPoint,
+    ViewRect, ViewSize, ViewportTransform, sanitize_dash_pattern_min,
     walk_visible_stroke_runs_with_scratch,
 };
 
 use crate::theme::finite_opacity;
 use crate::{
-    BackgroundPattern, BackgroundVignette, CanvasAppearance, CanvasTheme, EdgeStyleTarget,
-    FlowCanvasCallbacks,
+    BackgroundPattern, BackgroundVignette, CanvasAppearance, CanvasTheme, FlowCanvasCallbacks,
 };
 #[cfg(test)]
-use jellyflow::EdgeKind;
+use jellyflow::{EdgeInkInput, EdgeInkPalette, EdgeKind, EdgeStyleTarget, resolve_edge_ink};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Projection {
@@ -202,6 +200,7 @@ impl HullScratch {
     }
 }
 
+#[cfg(test)]
 pub(super) fn resolve_color32_ink(
     input: EdgeInkInput<Color32>,
     palette: &EdgeInkPalette<Color32>,
