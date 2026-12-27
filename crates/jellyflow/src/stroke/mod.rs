@@ -1732,6 +1732,8 @@ mod tests {
             branch_depth: 1,
             root_branch: None,
             source_side: side,
+            target_side: HandlePosition::Left,
+            has_underline_segment: false,
             kind: crate::EdgeKind::Structural,
             proxied: true,
             selected: false,

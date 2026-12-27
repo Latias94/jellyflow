@@ -370,6 +370,12 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             if self.graph.ports.contains_key(&port.id) || !seen_port_ids.insert(port.id) {
                 return Err(StoreError::DuplicatePort(port.id));
             }
+            if !port.valid_fallback_ratio() {
+                return Err(StoreError::Validation(
+                    1,
+                    vec![GraphValidationError::InvalidPortFallbackRatio(port.id)],
+                ));
+            }
             if port.key.trim().is_empty() {
                 return Err(StoreError::Validation(
                     1,
@@ -403,6 +409,12 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         }
         if self.graph.ports.contains_key(&port.id) {
             return Err(StoreError::DuplicatePort(port.id));
+        }
+        if !port.valid_fallback_ratio() {
+            return Err(StoreError::Validation(
+                1,
+                vec![GraphValidationError::InvalidPortFallbackRatio(port.id)],
+            ));
         }
         if port.key.trim().is_empty() {
             return Err(StoreError::Validation(

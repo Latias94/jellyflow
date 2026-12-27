@@ -463,11 +463,9 @@ impl CanvasView {
                 emphasis_dim: f32::from(emphasis == NodeEmphasis::Dimmed),
                 generation: plan.generation,
                 crossing_gaps: Default::default(),
-                paint: super::items::EdgePaintGeometry {
-                    target_side: route.endpoints.target.position,
-                    has_underline_segment: false,
-                    segments: Default::default(),
-                },
+                paint: Default::default(),
+                target_side: route.endpoints.target.position,
+                has_underline_segment: false,
                 trunk_group: None,
                 trunk_taper_ratio: 0.,
                 view_edge: crate::ViewEdgeId::Authored(edge),
@@ -559,11 +557,9 @@ impl CanvasView {
                     emphasis_dim: f32::from(emphasis == NodeEmphasis::Dimmed),
                     generation: plan.generation,
                     crossing_gaps: Default::default(),
-                    paint: super::items::EdgePaintGeometry {
-                        target_side: route.endpoints.target.position,
-                        has_underline_segment: route.underline_end.is_some(),
-                        segments: Default::default(),
-                    },
+                    paint: Default::default(),
+                    target_side: route.endpoints.target.position,
+                    has_underline_segment: route.underline_end.is_some(),
                     trunk_group: None,
                     trunk_taper_ratio: 0.,
                     view_edge: crate::ViewEdgeId::Structural(child),
@@ -1323,8 +1319,8 @@ impl EdgePaintPlan {
         } else {
             &self.elevated_edges[index - n]
         };
-        if item.paint.segments != Default::default() {
-            return item.paint.segments;
+        if item.paint != Default::default() {
+            return item.paint;
         }
         let Some(commands) = self.paint_commands(item, view) else {
             return Default::default();
@@ -1341,7 +1337,7 @@ impl EdgePaintPlan {
         } else {
             &mut self.elevated_edges[index - n]
         };
-        item.paint.segments = span;
+        item.paint = span;
         span
     }
 }

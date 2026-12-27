@@ -192,10 +192,11 @@ pub use stroke::{
     EdgeVisualSpec, MAX_HALO_WIDTH_PX, MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES,
     MeasuredScreenCubic, PreparedEdgeStroke, RibbonJoin, RibbonJoinGroup, RibbonSection,
     ScreenCubic, StrokeCap, StrokeCapPolicy, StrokeSample, StrokeWalkScratch,
-    TrunkStyleAccumulator, clip_segment_to_rect_f64, crossing_coverage, expand_knockout_rects,
-    expand_knockout_rects_into, flatten_edge_path_to_screen_into, for_each_shaft_segment,
-    halo_fade_boundaries, halo_per_side_spread_px, halo_total_extra_width_px, knockout_margin_px,
-    marker_stroke_width_cap, prepare_edge_stroke_into, resolve_crossing_arc_gaps,
+    TrunkStyleAccumulator, build_bridge_path_into, clip_segment_to_rect_f64, crossing_coverage,
+    expand_knockout_rects, expand_knockout_rects_into, flatten_edge_path_to_screen_into,
+    for_each_shaft_segment, halo_fade_boundaries, halo_per_side_spread_px,
+    halo_total_extra_width_px, knockout_margin_px, marker_stroke_width_cap,
+    prepare_crossing_fades_into, prepare_edge_stroke_into, resolve_crossing_arc_gaps,
     resolve_crossing_arc_gaps_into, resolve_edge_stroke_interval,
     resolve_edge_stroke_interval_with_cap, resolve_edge_visual_spec, resolve_edge_visual_state,
     resolve_marker_stroke_width, resolve_path_crossing_gaps_into,
@@ -205,9 +206,9 @@ pub use stroke::{
     solve_ribbon_inner_joins_with_scratch, solve_ribbon_joins_with_fringe,
     solve_ribbon_joins_with_scratch, solve_ribbon_sections, solve_ribbon_sections_with_caps,
     solve_ribbon_sections_with_scratch, solve_ribbon_sections_with_stops, solve_strip_with_caps,
-    solve_strip_with_scratch, visible_segment_intervals_outside_rects_f64,
-    walk_visible_stroke_runs, walk_visible_stroke_runs_with_gaps,
-    walk_visible_stroke_runs_with_scratch,
+    solve_strip_with_scratch, tapered_stroke_outlines, visible_segment_intervals_outside_rects_f64,
+    walk_tapered_stroke_outlines_into, walk_visible_stroke_runs,
+    walk_visible_stroke_runs_with_gaps, walk_visible_stroke_runs_with_scratch,
 };
 pub use swr_cache::{RasterRequest, RasterSlot, SwrLookup, SwrRasterCache, SwrRequest};
 pub use view::{

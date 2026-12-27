@@ -398,6 +398,10 @@ pub struct EdgePaintItem {
     pub root_branch: Option<NodeId>,
     /// Source side of the resolved route, including live geometry overrides.
     pub source_side: HandlePosition,
+    /// Target side of the resolved route, including live geometry overrides.
+    pub target_side: HandlePosition,
+    /// Whether this structural route ends with a paint-only underline segment.
+    pub has_underline_segment: bool,
     pub kind: EdgeKind,
     pub proxied: bool,
     pub selected: bool,
@@ -414,32 +418,7 @@ pub struct EdgePaintItem {
     pub hover_progress: f32,
     pub emphasis_dim: f32,
     pub(crate) crossing_gaps: ArenaSpan,
-    pub(crate) paint: EdgePaintGeometry,
-}
-
-/// Resolved paint geometry. The segment span belongs to the current plan generation.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct EdgePaintGeometry {
-    pub target_side: HandlePosition,
-    pub has_underline_segment: bool,
-    pub(super) segments: ArenaSpan,
-}
-
-impl Default for EdgePaintGeometry {
-    fn default() -> Self {
-        Self {
-            target_side: HandlePosition::Left,
-            has_underline_segment: false,
-            segments: ArenaSpan::default(),
-        }
-    }
-}
-
-impl std::ops::Deref for EdgePaintItem {
-    type Target = EdgePaintGeometry;
-    fn deref(&self) -> &Self::Target {
-        &self.paint
-    }
+    pub(crate) paint: ArenaSpan,
 }
 
 impl EdgePaintItem {
@@ -768,7 +747,7 @@ impl EdgePaintPlan {
         if item.generation != self.generation {
             return None;
         }
-        item.paint.segments.get(&self.dynamic_paint_segments)
+        item.paint.get(&self.dynamic_paint_segments)
     }
     pub fn crossing_gaps(&self, item: &EdgePaintItem) -> &[EdgeCrossingGap] {
         if item.generation != self.generation {
