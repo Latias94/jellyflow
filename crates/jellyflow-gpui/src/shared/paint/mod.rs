@@ -2,10 +2,9 @@
 //! interactive minimaps.
 
 use crate::backend::{Bounds, Hsla, Pixels, Point, point, px, size};
-use jellyflow::{
-    CanvasPoint, EdgeInkInput, EdgeInkPalette, ResolvedEdgeInk, ViewPoint, ViewRect,
-    ViewportTransform, resolve_edge_ink,
-};
+use jellyflow::{CanvasPoint, ResolvedEdgeInk, ViewPoint, ViewRect, ViewportTransform};
+#[cfg(test)]
+use jellyflow::{EdgeInkInput, EdgeInkPalette, resolve_edge_ink};
 
 #[cfg(test)]
 mod tests;
@@ -53,21 +52,18 @@ pub(super) fn opacity(value: f32) -> f32 {
 
 pub(super) struct Wire(pub(super) ResolvedEdgeInk<Hsla>);
 
+pub(super) fn scale_alpha(mut c: Hsla, a: f32) -> Hsla {
+    c.a = opacity(c.a) * opacity(a);
+    c
+}
+
+#[cfg(test)]
 impl Wire {
     pub(super) fn resolve(
         input: EdgeInkInput<Hsla>,
         palette: &EdgeInkPalette<Hsla>,
     ) -> Option<Self> {
-        resolve_edge_ink(
-            input,
-            palette,
-            |mut c, a| {
-                c.a = opacity(c.a) * opacity(a);
-                c
-            },
-            |c| c.a > 0.0,
-        )
-        .map(Self)
+        resolve_edge_ink(input, palette, scale_alpha, |c| c.a > 0.0).map(Self)
     }
 }
 
@@ -88,7 +84,7 @@ pub(super) use stroke::{StrokeBuffers, paint_hull};
 
 pub(super) use debug::{DebugPaint, paint_debug};
 pub(super) use drop_preview::measure_detach_pill;
-pub(super) use edges::{EdgePaintContext, ResolvedEdgeStyles, paint_edges};
+pub(super) use edges::{EdgePaintContext, paint_edges, paint_exiting_edges};
 pub(super) use grid::paint_background_and_grid;
 pub(super) use interaction::{
     OverlayPaintContext, measure_indicator, paint_backdrop_dim, paint_exiting_nodes,

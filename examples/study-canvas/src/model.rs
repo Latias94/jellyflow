@@ -58,22 +58,12 @@ impl CanvasMode {
         profile.connection.node_body_connect_modifier =
             jellyflow::NodeBodyConnectModifier::AltShift;
         profile.scene.side_anchor_fan_out = jellyflow::SideAnchorFanOutPolicy::balanced();
-        profile.scene.structural_connectors = theme.structural_connector_mode();
-        profile.scene.summary_bracket_shape = match theme.skeleton.branch.color_mode {
-            jellyflow_mindmap::BranchColorMode::ByDepth => {
-                jellyflow::SummaryBracketShape::SquareBracket
-            }
-            jellyflow_mindmap::BranchColorMode::Monochrome => {
-                jellyflow::SummaryBracketShape::StraightBar
-            }
-            _ => jellyflow::SummaryBracketShape::CurlyBrace,
-        };
+        theme.apply_to_profile(&mut profile);
         profile.scene.lod_hysteresis = 0.04;
         profile.scene.keep_selected_full_lod = true;
         // The 34% and 18% demo states must cross the descending hysteresis thresholds.
         profile.scene.compact_zoom = Some(0.39);
         profile.scene.overview_zoom = Some(0.23);
-        profile.drop.orientation = theme.layout().branch_layout_mode();
         profile
     }
 }

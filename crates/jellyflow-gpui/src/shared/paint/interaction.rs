@@ -1,12 +1,9 @@
 use super::drop_preview::{circle, faded, line, paint_drop_preview, plus};
-use super::{ScreenPoint, Wire, opacity, view_rect_to_window, view_to_window};
-use crate::backend::{
-    App, BorderStyle, Bounds, Corners, Edges, Hsla, PaintQuad, PathBuilder, Pixels, Point, Window,
-    fill, point, px,
-};
-use crate::{CanvasAppearance, CanvasTheme, EdgeStyle};
+use super::{ScreenPoint, Wire, view_rect_to_window, view_to_window};
+use crate::backend::{App, Bounds, Hsla, PathBuilder, Pixels, Point, Window, fill, px};
+use crate::{CanvasAppearance, CanvasTheme};
 use jellyflow::{
-    EdgeInkInput, FramePlan, HitTarget, ViewRect, ViewSize,
+    FramePlan, HitTarget, ResolvedEdgeInk, ViewRect, ViewSize,
     paint::{InteractionOverlayScene, OverlayLayer as L, OverlayPrimitive as P},
 };
 
@@ -31,6 +28,19 @@ pub(super) fn overlay_plus_color(
         theme.interaction.handle_stroke
     };
     faded(base, opacity)
+}
+
+pub(super) fn group_resize_path(
+    bounds: Bounds<Pixels>,
+    dash: (f32, f32),
+) -> Option<crate::backend::Path> {
+    let mut path = PathBuilder::stroke(px(1.)).dash_array(&[px(dash.0), px(dash.1)]);
+    path.move_to(bounds.origin);
+    path.line_to(bounds.top_right());
+    path.line_to(bounds.bottom_right());
+    path.line_to(bounds.bottom_left());
+    path.close();
+    path.build().ok()
 }
 
 fn paint_layer(
@@ -107,14 +117,16 @@ fn paint_layer(
                 .border_widths(px(width))
                 .border_color(theme.interaction.marquee_stroke),
             ),
-            P::DashedRect { rect, opacity, .. } => window.paint_quad(PaintQuad {
-                bounds: view_rect_to_window(origin, rect),
-                corner_radii: Corners::all(px(0.)),
-                background: Hsla::transparent_black().into(),
-                border_widths: Edges::all(px(1.)),
-                border_color: faded(theme.edges.selected, opacity),
-                border_style: BorderStyle::Dashed,
-            }),
+            P::DashedRect {
+                rect,
+                opacity,
+                dash,
+            } => {
+                let bounds = view_rect_to_window(origin, rect);
+                if let Some(path) = group_resize_path(bounds, dash) {
+                    window.paint_path(path, faded(theme.edges.selected, opacity));
+                }
+            }
             P::Polyline { start, len, closed } => {
                 let pts = &scene.points[start..start + len];
                 let mut draw = |mut builder: PathBuilder, color: Hsla| {
@@ -236,9 +248,7 @@ pub(in crate::shared) struct OverlayPaintContext<'a> {
     pub bounds: Bounds<Pixels>,
     pub frame: &'a FramePlan,
     pub appearance: &'a CanvasAppearance,
-    pub preview_style: Option<EdgeStyle>,
-    pub edge_anim_phase: f32,
-    pub reduce_motion: bool,
+    pub preview_ink: Option<&'a ResolvedEdgeInk<Hsla>>,
     pub show_drop_preview: bool,
     pub scene: &'a InteractionOverlayScene,
     pub drop_scene: &'a jellyflow::paint::DropPreviewScene,
@@ -254,9 +264,7 @@ pub(in crate::shared) fn paint_overlays(
         bounds,
         frame,
         appearance,
-        preview_style,
-        edge_anim_phase,
-        reduce_motion,
+        preview_ink,
         show_drop_preview,
         scene,
         hints,
@@ -280,23 +288,11 @@ pub(in crate::shared) fn paint_overlays(
     // 3. Active connection wire preview (honoring custom colors, gradients, dashes, and animation).
     if let Some(conn) = &presentation.connection_preview
         && let Some(path) = &conn.path
+        && let Some(ink) = preview_ink
     {
-        let palette = &theme.edges;
-        let input = EdgeInkInput::from_connection_preview(
-            conn,
-            preview_style.unwrap_or_default(),
-            palette,
-            viewport.zoom,
-            appearance.edge_width,
-        )
-        .with_emphasis_mode(appearance.edge_emphasis)
-        .with_dimmed_edge_opacity(appearance.chrome.dimmed_edge_opacity)
-        .with_motion(reduce_motion, f64::from(edge_anim_phase));
-        if let Some(wire) = Wire::resolve(input, palette) {
-            preview_animated =
-                wire.paint(bounds, viewport, path.into(), (&[], &[]), strokes, window)
-                    && wire.0.moving;
-        }
+        preview_animated =
+            Wire(*ink).paint(bounds, viewport, path.into(), (&[], &[]), strokes, window)
+                && ink.moving;
     }
 
     for layer in [L::Marquee, L::Lasso, L::Knife, L::GroupResize, L::Handles] {
@@ -322,24 +318,12 @@ pub(in crate::shared) fn paint_exiting_nodes(
         if !rect.is_positive_finite() || item.opacity <= 0. {
             continue;
         }
-        let a = opacity(item.opacity);
-        let tint = if item.is_container {
-            theme.edges.proxied
-        } else {
-            theme.edges.structural
-        };
-        let bg = Hsla {
-            a: a * if item.is_container { 0.06 } else { 0.17 },
-            ..tint
-        };
+        let style = jellyflow::resolve_exiting_node_style(item, theme, super::scale_alpha);
         window.paint_quad(
-            fill(view_rect_to_window(bounds.origin, rect), bg)
-                .corner_radii(px(7. * item.scale))
-                .border_widths(px(1.5))
-                .border_color(Hsla {
-                    a: a * tint.a,
-                    ..tint
-                }),
+            fill(view_rect_to_window(bounds.origin, rect), style.fill)
+                .corner_radii(px(style.corner_radius_px))
+                .border_widths(px(style.border_width_px))
+                .border_color(style.border),
         );
     }
 }
@@ -403,8 +387,16 @@ impl IndicatorBuffers {
     }
 }
 
-const ARROW_SIZE: f32 = 10.;
-const COUNT_GAP: f32 = 4.;
+fn caption_size(
+    line: &crate::backend::ShapedLine,
+    style: &jellyflow::OffscreenIndicatorStyle,
+    scale: f32,
+) -> ViewSize {
+    ViewSize::new(
+        line.width.as_f32(),
+        style.font_size_px.max(1.) * 4. / 3. * scale,
+    )
+}
 
 fn indicator_caption(
     count: usize,
@@ -433,21 +425,9 @@ pub(in crate::shared) fn measure_indicator(
     let scale = appearance.resolved_ui_scale(window);
     let (_, fg, _) = indicator_colors(item, frame, appearance);
     let line = indicator_caption(item.count, style, scale, fg, window);
-    let width = line
-        .as_ref()
-        .map_or(0., |line| line.width.as_f32() + COUNT_GAP * scale);
-    let height = if line.is_some() {
-        (style.font_size_px.max(1.) * 4. / 3.).max(ARROW_SIZE)
-    } else {
-        ARROW_SIZE
-    };
-    (
-        ViewSize::new(
-            width + (ARROW_SIZE + style.padding_x_px.max(0.) * 2.) * scale,
-            (height + style.padding_y_px.max(0.) * 2.).max(style.min_height_px) * scale,
-        ),
-        line,
-    )
+    let size = line.as_ref().map(|line| caption_size(line, style, scale));
+    let geometry = jellyflow::resolve_indicator_geometry(item, size, style, scale);
+    (geometry.pill_rect.size, line)
 }
 
 fn indicator_colors(
@@ -478,13 +458,13 @@ pub(in crate::shared) fn paint_indicators(
     let style = &appearance.indicator_style;
     for (item, count) in placed.items.iter().zip(&placed.captions) {
         let (bg, fg, hovered) = indicator_colors(item, frame, appearance);
-        let rect = item.screen_rect;
         if frame.hit_plan.indicator_bounds(item).is_none() {
             continue;
         }
-        let width = rect.size.width;
-        let height = rect.size.height;
-        let inset = (style.padding_x_px.max(0.) + ARROW_SIZE * 0.5) * scale;
+        let size = count.as_ref().map(|line| caption_size(line, style, scale));
+        let geometry = jellyflow::resolve_indicator_geometry(item, size, style, scale);
+        let rect = geometry.pill_rect;
+        let ViewSize { width, height } = rect.size;
         let pill = view_rect_to_window(origin, rect);
         window.paint_quad(
             fill(pill, bg)
@@ -498,36 +478,18 @@ pub(in crate::shared) fn paint_indicators(
                 })
                 .border_widths(px(if hovered { 2. } else { 1. } * scale)),
         );
-        let d = item.direction;
-        let arrow_right = d.x > 0.;
-        let center = pill.origin
-            + point(
-                px(if arrow_right { width - inset } else { inset }),
-                px(height * 0.5),
-            );
-        let at = |along: f32, side: f32| {
-            let (along, side) = (along * scale, side * scale);
-            center + point(px(d.x * along - d.y * side), px(d.y * along + d.x * side))
-        };
+        let [a, b, c] = geometry.arrow.map(|p| view_to_window(origin, p));
         let mut arrow = super::stroke::stroke_builder(2. * scale, crate::StrokeCap::Round);
-        arrow.move_to(at(-2.5, -4.));
-        arrow.line_to(at(2.5, 0.));
-        arrow.line_to(at(-2.5, 4.));
+        arrow.move_to(a);
+        arrow.line_to(b);
+        arrow.line_to(c);
         if let Ok(path) = arrow.build() {
             window.paint_path(path, fg);
         }
-        if let Some(count) = count {
-            let line_height = style.font_size_px.max(1.) * 4. / 3. * scale;
-            let offset = (ARROW_SIZE + COUNT_GAP) * 0.5 * scale;
-            let pos = pill.origin
-                + point(
-                    px((width - count.width.as_f32()) * 0.5
-                        + if arrow_right { -offset } else { offset }),
-                    px((height - line_height) * 0.5),
-                );
+        if let (Some(count), Some(pos), Some(size)) = (count, geometry.caption_origin, size) {
             let _ = count.paint(
-                pos,
-                px(line_height),
+                view_to_window(origin, pos),
+                px(size.height),
                 crate::backend::TextAlign::Left,
                 None,
                 window,

@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use jellyflow::{
-    AxisSize, CanvasEngine, CanvasPoint, CanvasRect, CanvasSize, DropIntent, FrameHits, FramePlan,
+    AxisSize, CanvasEngine, CanvasRect, CanvasSize, DropIntent, EdgeInkPlan, FrameHits, FramePlan,
     GraphCommandTarget, InputContext, MeasuredPort, NodeEmphasis, NodeId, NodeLayer,
     NodeLayoutItem, NodeMeasurement, OverlayId, PortMeasurement, ViewPoint, ViewRect, ViewSize,
     clip_hit_rect,
@@ -14,8 +14,8 @@ use crate::shared::node::{
     InputRegions, MiniMapOverlayPainter, NodeRenderInputs, PortRecorder, local_rect,
 };
 use crate::shared::paint::{
-    DebugPaint, EdgePaintContext, OverlayPaintContext, ResolvedEdgeStyles, measure_detach_pill,
-    paint_backdrop_dim, paint_background_and_grid, paint_debug, paint_edges, paint_exiting_nodes,
+    DebugPaint, EdgePaintContext, OverlayPaintContext, measure_detach_pill, paint_backdrop_dim,
+    paint_background_and_grid, paint_debug, paint_edges, paint_exiting_edges, paint_exiting_nodes,
     paint_indicators, paint_minimap, paint_overlays, view_to_window,
 };
 use crate::{
@@ -294,7 +294,7 @@ pub(super) struct FrameBuffers {
     label_scratch: jellyflow::paint::EdgeLabelPassScratch,
     minimap: jellyflow::MiniMapScene,
     strokes: crate::shared::paint::StrokeBuffers,
-    edge_styles: ResolvedEdgeStyles,
+    edge_ink: EdgeInkPlan<Hsla>,
     overlays: jellyflow::paint::InteractionOverlayScene,
     pub(super) drop_scene: jellyflow::paint::DropPreviewScene,
     indicators: crate::shared::paint::IndicatorBuffers,
@@ -566,14 +566,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             let ports = if canonical && !context.skip_ports {
                 let ports: Vec<_> = recorded
                     .into_iter()
-                    .filter_map(|(id, side, bounds)| {
-                        let rect_in_node = canonical_port_rect(bounds, origin, zoom)?;
-                        Some(MeasuredPort {
-                            id,
-                            side,
-                            rect_in_node,
-                        })
-                    })
+                    .filter_map(|(id, side, bounds)| measure_port(id, side, bounds, origin, zoom))
                     .collect();
                 if ports.is_empty() {
                     PortMeasurement::Empty
@@ -645,16 +638,12 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         self.prepaint_labels(&frame, mask, &mut state, &mut hits, window, cx);
         (state.drop_preview, state.show_default_drop_preview) =
             self.prepaint_drop_preview(&frame, mask, state.attach_label_rect, window, cx);
-        self.resolve_edge_styles(&frame, cx, &mut state.buffers.edge_styles);
+        self.resolve_edge_ink(&frame, cx, &mut state.buffers.edge_ink);
         if (self.selection_overlay_renderer.is_some() && frame.selection_screen_bounds.is_some())
             || (self.node_hover_chrome_renderer.is_some() && frame.hovered_node_rect.is_some())
             || (self.edge_hover_action_renderer.is_some() && frame.hovered_edge_midpoint.is_some())
         {
-            let clearance = state.buffers.edge_styles.corridor_half_width(
-                &frame,
-                &self.appearance,
-                &mut state.buffers.strokes,
-            );
+            let clearance = state.buffers.edge_ink.corridor_half_width_px();
             state
                 .buffers
                 .placement
@@ -883,10 +872,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         if let Some(hitbox) = &state.camera_hitbox {
             self.install_camera_listeners(window, hitbox.clone(), &state.input_regions);
         }
-        let edge_styles = &mut state.buffers.edge_styles;
-
-        let phase = self.edge_anim_phase.get();
-        let reduce_motion = self.engine.borrow().is_motion_disabled();
+        let edge_ink = &state.buffers.edge_ink;
         let visible_canvas = self.layer_painter.as_ref().and_then(|_| {
             ViewRect::new(ViewPoint::default(), frame.viewport_size).to_canvas_rect(frame.viewport)
         });
@@ -949,22 +935,20 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             for el in &mut state.backdrop_adornments {
                 el.paint(window, cx);
             }
+            paint_exiting_edges(bounds, frame, edge_ink, &mut state.buffers.strokes, window);
+            paint_exiting_nodes(bounds, frame, &self.appearance.theme, window);
             let edges_animated = paint_edges(
                 EdgePaintContext {
                     bounds,
                     view: self.engine.borrow().view(),
                     crossing_policy: self.engine.borrow().profile().scene.edge_crossings,
                     frame,
-                    appearance: &self.appearance,
-                    resolved_styles: edge_styles,
+                    ink: edge_ink,
                     label_rects: &state.buffers.label_scratch,
                     scratch: &mut state.buffers.strokes,
-                    edge_anim_phase: phase,
-                    reduce_motion,
                 },
                 window,
             );
-            paint_exiting_nodes(bounds, frame, &self.appearance.theme, window);
             for el in state
                 .foreground
                 .iter_mut()
@@ -990,9 +974,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                     bounds,
                     frame,
                     appearance: &self.appearance,
-                    preview_style: edge_styles.preview,
-                    edge_anim_phase: phase,
-                    reduce_motion,
+                    preview_ink: edge_ink.connection_preview(),
                     show_drop_preview: state.show_default_drop_preview,
                     hints: &state.buffers.chrome_hints,
                     scene: &state.buffers.overlays,
@@ -1499,11 +1481,29 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
         elements
     }
 
-    fn resolve_edge_styles(&self, frame: &FramePlan, cx: &App, styles: &mut ResolvedEdgeStyles) {
-        styles.clear();
-        if let Some(resolve) = &self.edge_style_resolver {
-            styles.resolve(frame, |target| resolve(&self.source, target, cx));
-        }
+    fn resolve_edge_ink(&self, frame: &FramePlan, cx: &App, styles: &mut EdgeInkPlan<Hsla>) {
+        let options = jellyflow::EdgeInkPlanOptions::default()
+            .with_default_width_px(self.appearance.edge_width)
+            .with_emphasis_mode(self.appearance.edge_emphasis)
+            .with_dimmed_edge_opacity(self.appearance.chrome.dimmed_edge_opacity)
+            .with_motion(
+                self.engine.borrow().is_motion_disabled(),
+                f64::from(self.edge_anim_phase.get()),
+            );
+        styles.resolve_frame_into(
+            frame,
+            &self.appearance.theme.edges,
+            options,
+            crate::shared::paint::scale_alpha,
+            |c| c.a > 0.,
+            |target| {
+                self.edge_style_resolver
+                    .as_ref()
+                    .map_or_else(Default::default, |resolve| {
+                        resolve(&self.source, target, cx)
+                    })
+            },
+        );
     }
 
     fn install_camera_listeners(
@@ -1679,22 +1679,20 @@ fn render_default_edge_label(
         .into_any_element()
 }
 
-fn canonical_port_rect(
+fn measure_port(
+    id: jellyflow::PortId,
+    side: jellyflow::HandlePosition,
     bounds: Bounds<Pixels>,
     origin: Point<Pixels>,
     zoom: f32,
-) -> Option<CanvasRect> {
-    let rect = CanvasRect::new(
-        CanvasPoint::new(
-            (bounds.origin.x - origin.x).as_f32() / zoom,
-            (bounds.origin.y - origin.y).as_f32() / zoom,
-        ),
-        CanvasSize::new(
-            bounds.size.width.as_f32() / zoom,
-            bounds.size.height.as_f32() / zoom,
-        ),
-    );
-    rect.is_positive_finite().then_some(rect)
+) -> Option<MeasuredPort> {
+    MeasuredPort::from_view_rect(
+        id,
+        side,
+        local_rect(origin, bounds),
+        ViewPoint::default(),
+        zoom,
+    )
 }
 
 fn node_element_id(id: NodeId) -> ElementId {
@@ -1762,20 +1760,23 @@ fn apply_node_sizing_for_layout(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Bounds, CanvasPoint, CanvasRect, CanvasSize, canonical_port_rect, point, px, size,
-    };
+    use super::{Bounds, CanvasRect, CanvasSize, measure_port, point, px, size};
     #[test]
     fn canonical_port_preserves_subunit_width_and_rejects_empty_bounds() {
+        use jellyflow::{CanvasPoint, HandlePosition, PortId};
         let origin = point(px(20.), px(10.));
+        let measure = |bounds| {
+            measure_port(PortId::new(), HandlePosition::Left, bounds, origin, 4.)
+                .map(|port| port.rect_in_node)
+        };
         let bounds = |width| Bounds::new(point(px(32.), px(18.)), size(px(width), px(2.)));
         assert_eq!(
-            canonical_port_rect(bounds(1.), origin, 4.),
+            measure(bounds(1.)),
             Some(CanvasRect::new(
                 CanvasPoint::new(3., 2.),
                 CanvasSize::new(0.25, 0.5)
             ))
         );
-        assert!(canonical_port_rect(bounds(0.), origin, 4.).is_none());
+        assert!(measure(bounds(0.)).is_none());
     }
 }

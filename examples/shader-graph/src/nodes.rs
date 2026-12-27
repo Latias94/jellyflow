@@ -35,48 +35,29 @@ pub fn build_shader_edge_style_resolver(
     animate_flow: AnimateFlowCell,
 ) -> EdgeStyleResolver<ShaderStore> {
     edge_style_resolver(move |store: &Entity<ShaderStore>, target, cx| {
-        let graph = store.read(cx).graph();
-        let animate = animate_flow.get();
-        match target {
-            EdgeStyleTarget::Edge { item, .. } => {
-                let Some(e) = item.authored_edge().and_then(|id| graph.edges.get(&id)) else {
-                    return EdgeStyle::default();
-                };
-                let src_ty = match e.source_anchor {
-                    EdgeAnchor::Port(pid) => graph.ports.get(&pid).map(|p| p.data.ty),
-                    _ => None,
-                };
-                let dst_ty = match e.target_anchor {
-                    EdgeAnchor::Port(pid) => graph.ports.get(&pid).map(|p| p.data.ty),
-                    _ => None,
-                };
-                let mut style = match (src_ty, dst_ty) {
-                    (Some(s), Some(t)) if s != t => {
-                        EdgeStyle::default().with_gradient(s.color(), t.color())
-                    }
-                    (Some(s), _) => EdgeStyle::default().with_color(s.color()),
-                    (None, Some(t)) => EdgeStyle::default().with_color(t.color()),
-                    (None, None) => EdgeStyle::default(),
-                };
-                if animate {
-                    style = style
-                        .with_dash(10.0, 6.0)
-                        .with_animated(true)
-                        .with_speed(46.0);
-                }
-                style
-            }
-            EdgeStyleTarget::ConnectionPreview { source_port, .. } => {
-                let origin_ty = source_port
-                    .and_then(|pid| graph.ports.get(&pid))
-                    .map(|p| p.data.ty);
-                let mut style = EdgeStyle::default().with_width(2.8);
-                if let Some(ty) = origin_ty {
-                    style = style.with_color(ty.color());
-                }
-                style
-            }
-            _ => EdgeStyle::default(),
+        let store = store.read(cx);
+        let Some((source, destination)) = target.ports(store) else {
+            return EdgeStyle::default();
+        };
+        let port_type = |id| store.graph().ports.get(&id).map(|port| port.data.ty);
+        let source = source.and_then(port_type);
+        if matches!(target, EdgeStyleTarget::ConnectionPreview { .. }) {
+            let style = EdgeStyle::default().with_width(2.8);
+            return source.map_or(style, |ty| style.with_color(ty.color()));
+        }
+        let style = EdgeStyle::default();
+        let style = match (source, destination.and_then(port_type)) {
+            (Some(s), Some(t)) if s != t => style.with_gradient(s.color(), t.color()),
+            (Some(ty), _) | (_, Some(ty)) => style.with_color(ty.color()),
+            _ => style,
+        };
+        if animate_flow.get() {
+            style
+                .with_dash(10.0, 6.0)
+                .with_animated(true)
+                .with_speed(46.0)
+        } else {
+            style
         }
     })
 }
@@ -85,8 +66,8 @@ pub fn build_shader_edge_style_resolver(
 #[must_use]
 pub fn build_shader_node_renderer(rename_input: Entity<InputState>) -> NodeRenderer<ShaderStore> {
     node_renderer_mut(move |store: &Entity<ShaderStore>, ctx, _window, cx| {
-        let graph = store.read(cx).graph();
-        let Some(node) = graph.nodes.get(&ctx.id()) else {
+        let store = store.read(cx);
+        let Some(node) = store.graph().nodes.get(&ctx.id()) else {
             return div().into_any_element();
         };
 
@@ -95,18 +76,14 @@ pub fn build_shader_node_renderer(rename_input: Entity<InputState>) -> NodeRende
         if node.data.is_comment_group() {
             return render_comment_group(
                 &node.data,
-                node.data
-                    .display_subtitle(store.read(cx), ctx.id())
-                    .into_owned(),
+                node.data.display_subtitle(store, ctx.id()).into_owned(),
                 ctx,
                 editor,
             );
         }
         if let ShaderNodeKind::Reroute(ty) = node.data.kind {
-            let ports: Vec<(PortId, PortDirection)> = graph
-                .ports
-                .values()
-                .filter(|p| p.node == ctx.id())
+            let ports: Vec<(PortId, PortDirection)> = store
+                .node_ports(ctx.id())
                 .map(|p| (p.id, p.direction))
                 .collect();
             return render_reroute_knot(&node.data, ty, &ports, ctx, editor);
@@ -118,7 +95,7 @@ pub fn build_shader_node_renderer(rename_input: Entity<InputState>) -> NodeRende
             NodeLod::Full => {
                 let mut inputs: Vec<(u16, PortId, String, PortType)> = Vec::new();
                 let mut outputs: Vec<(u16, PortId, String, PortType)> = Vec::new();
-                for p in graph.ports.values().filter(|p| p.node == ctx.id()) {
+                for p in store.node_ports(ctx.id()) {
                     match p.direction {
                         PortDirection::In => {
                             inputs.push((p.data.slot, p.id, p.data.label.clone(), p.data.ty));

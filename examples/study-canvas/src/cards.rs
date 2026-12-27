@@ -17,7 +17,7 @@ use jellyflow::{CanvasSize, DropIntent, Node, NodeId, NodeLod};
 use jellyflow_gpui_kit::{NodeRenderContext, NodeRenderer, node_renderer_mut};
 
 use crate::model::{AccentColor, StudyCard, StudyLayout, StudyStore, color};
-use jellyflow_mindmap::{NodeShape, ResolvedNodeTheme};
+use jellyflow_mindmap::{NodeShape, ResolvedNodeTheme, ResolvedUnderline};
 
 /// Shared active tag filter highlighted across cards when the user clicks a `#tag` pill.
 pub type ActiveTagCell = Rc<RefCell<Option<String>>>;
@@ -113,10 +113,6 @@ pub fn build_study_card_renderer(
                     style.fill = chapter_fill(style.fill, style.accent);
                 }
             }
-            let underline = node
-                .branch_summary
-                .as_ref()
-                .and_then(|_| style.fallback_underline_width_px(item.has_structural_underline));
             let is_study_cards = style.shape == NodeShape::Card
                 && theme.skeleton.branch.color_mode == jellyflow_mindmap::BranchColorMode::ByDepth;
             if is_study_cards {
@@ -164,6 +160,14 @@ pub fn build_study_card_renderer(
             let dimmed = (ctx.emphasis() == jellyflow::NodeEmphasis::Dimmed
                 || (active_tag.is_some() && !matches_tag))
                 && !item.selected;
+            let underline = theme.resolve_fallback_underline(
+                &style,
+                item.has_structural_underline,
+                item.screen_rect(),
+                ctx.zoom,
+                node.branch_connector
+                    .and_then(|connector| connector.attachment),
+            );
             let shell = card_shell(
                 ctx,
                 style,
@@ -307,7 +311,7 @@ fn card_shell(
     ctx: &NodeRenderContext,
     style: ResolvedNodeTheme,
     matches_tag: bool,
-    underline: Option<f32>,
+    underline: Option<ResolvedUnderline>,
 ) -> Div {
     let zoom = ctx.zoom.max(0.05);
     let flat = matches!(style.shape, NodeShape::Underline | NodeShape::Borderless);
@@ -330,24 +334,44 @@ fn card_shell(
         _ => element.rounded(px(style.radius_px * zoom)),
     };
 
-    // The structural path already paints the full bottom edge behind the node.
-    rounded(div().relative().w_full().overflow_hidden())
+    let shell = div()
+        .relative()
+        .w_full()
+        .when(underline.is_none(), |card| card.overflow_hidden());
+    rounded(shell)
         .when(!flat, |card| {
             card.bg(color(style.fill))
                 .border(px(style.border_width_px * zoom))
                 .border_color(border)
                 .shadow_xs()
         })
-        .when_some(underline, |card, width| {
-            // Summary braces replace the incoming branch that normally draws this line.
+        .when_some(underline, |card, line| {
+            let inset = ctx.item.screen_rect().bottom() - line.start.y;
             card.child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(width))
-                    .bg(accent),
+                gpui_kit::canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        use gpui_kit::{LineCap, PathBuilder, PathStyle, StrokeOptions, point};
+                        let mut path =
+                            PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                                line_width: line.width_px,
+                                line_cap: match line.cap {
+                                    jellyflow::StrokeCap::Butt => LineCap::Butt,
+                                    jellyflow::StrokeCap::Square => LineCap::Square,
+                                    _ => LineCap::Round,
+                                },
+                                ..Default::default()
+                            }));
+                        let y = bounds.bottom() - px(inset);
+                        path.move_to(point(bounds.left(), y));
+                        path.line_to(point(bounds.right(), y));
+                        if let Ok(path) = path.build() {
+                            window.paint_path(path, color(line.color));
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
             )
         })
         .when(flat && (emphasis || ctx.item.hovered), |card| {
@@ -425,7 +449,8 @@ fn render_full_card(
         .map(|(ix, t)| (ix, t.clone()))
         .collect();
     let flags: Vec<_> = state_badges(ctx, dark, (9.0 * zoom).max(4.0)).collect();
-    let show_fold = !centered_root && (ctx.has_branch_children() || item.collapsed);
+    let show_fold =
+        !centered_root && item.accepts_adornments() && item.fold_badge_count().is_some();
     let visible_sources: Vec<_> = card
         .sources
         .iter()
@@ -705,6 +730,7 @@ fn render_compact_card(
     };
     let text = color(style.text);
     shell
+        .w(px(item.screen_size.width))
         .h(px(h))
         .px(px(ctx.scale_px(style.padding_x_px).max(4.0)))
         .flex()
@@ -727,19 +753,6 @@ fn render_compact_card(
             )
             .when(compact, |row| {
                 row.children(state_badges(ctx, style.fill.is_dark(), 6.0))
-            })
-            .when(item.collapsed_descendant_count > 0 && h >= 18.0, |row| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .px(px(4.0))
-                        .rounded_full()
-                        .bg(Hsla { a: 0.14, ..text })
-                        .text_size(px(font))
-                        .line_height(px(font))
-                        .text_color(text)
-                        .child(format!("+{}", item.collapsed_descendant_count)),
-                )
             })
         })
         .into_any_element()

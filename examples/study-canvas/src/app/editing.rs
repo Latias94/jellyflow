@@ -389,36 +389,50 @@ impl StudyCanvasWorkspace {
     ) -> bool {
         let policy = self.layout.borrow().mode.policy();
         let geometry = self.layout.borrow().geometry();
-        let mut plan = {
-            let store = self.store.read(cx);
-            match plan_mindmap_command(
-                store,
-                &policy,
-                &geometry,
-                &mut LayoutScratch::default(),
-                &command,
-            ) {
-                Ok(plan) => plan,
-                Err(error) => {
-                    self.status_banner = format!("Could not edit branch. {error}");
-                    cx.notify();
-                    return false;
-                }
-            }
-        };
-        // Inline editing is opened explicitly through `CardEditor::begin_title_edit` when desired.
-        plan.edit_target = None;
-        let report = self.canvas.update(cx, |canvas, canvas_cx| {
+        let result = self.canvas.update(cx, |canvas, canvas_cx| {
             canvas.with_engine_and_source_mut(window, canvas_cx, |engine, store| {
-                if let Some(node) = node {
-                    store.stage_mindmap_node(node);
+                let mut scratch = LayoutScratch::default();
+                let result = if let Some(node) = node {
+                    // Card creation defers inline editing to begin_title_edit. Summaries and
+                    // wrapped parents should stay selected until the user starts editing.
+                    plan_mindmap_command(store, &policy, &geometry, &mut scratch, &command).map(
+                        |mut plan| {
+                            plan.edit_target = None;
+                            store.stage_mindmap_node(node);
+                            let report = apply_mindmap_plan_to_engine(engine, store, &plan, true);
+                            store.clear_staged_mindmap_nodes();
+                            report
+                        },
+                    )
+                } else {
+                    apply_mindmap_command_to_engine(
+                        engine,
+                        store.document_mut(),
+                        &policy,
+                        &geometry,
+                        &mut scratch,
+                        &command,
+                        |_| chrome::new_topic(CanvasPoint::default()),
+                        true,
+                    )
+                };
+                match result {
+                    Ok(mut report) => {
+                        let effects = std::mem::take(&mut report.effects);
+                        (Ok(report), effects)
+                    }
+                    Err(error) => (Err(error), Default::default()),
                 }
-                let mut report = apply_mindmap_plan_to_engine(engine, store, &plan, true);
-                store.clear_staged_mindmap_nodes();
-                let effects = std::mem::take(&mut report.effects);
-                (report, effects)
             })
         });
+        let report = match result {
+            Ok(report) => report,
+            Err(error) => {
+                self.status_banner = format!("Could not edit branch. {error}");
+                cx.notify();
+                return false;
+            }
+        };
         match report.apply_outcome {
             ApplyOutcome::Applied(_) => {
                 self.active_node = report.next_selection.or_else(|| {

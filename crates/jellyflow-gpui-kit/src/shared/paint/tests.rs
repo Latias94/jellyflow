@@ -50,6 +50,25 @@ fn signed_area(points: &[ViewPoint]) -> f32 {
 }
 
 #[test]
+fn resize_outline_uses_the_requested_dash_period_and_live_bounds() {
+    let mask = ContentMask {
+        bounds: Bounds::new(pt(0., 0.), size(px(700.), px(480.))),
+    };
+    let render = |width, dash| {
+        let rect = Bounds::new(pt(100., 140.), size(px(width), px(150.)));
+        let path = super::interaction::group_resize_path(rect, dash).unwrap();
+        let painted = PaintedPath::new(path, 1., mask, hsla(0., 0., 0., 1.).into());
+        let (mut paints, mut curves) = (Vec::new(), Vec::new());
+        painted.append_to(&mut paints, &mut curves, &mut Vec::new());
+        assert_eq!(paints[0].bounds, rect.dilate(px(0.5)).scale(1.));
+        curves.len()
+    };
+    let resting = render(360., (5., 4.));
+    assert!(resting > render(360., (10., 8.)));
+    assert!(resting < render(440., (5., 4.)));
+}
+
+#[test]
 fn paint_path_commands_emits_fill_solid_stroke_and_dash_geometry() {
     use crate::{CanvasPaintContext, CanvasPaintLayer};
     use jellyflow::{CanvasEngine, CanvasProfile, FrameHits, Graph};
@@ -1886,25 +1905,35 @@ fn one_style_per_edge_bracket_and_trunk_reuses_storage_for_corridors() {
     assert!(expected.iter().all(|n| *n > 0));
     let mut frame = FramePlan::default();
     frame.edge_plan = plan;
-    let mut styles = super::ResolvedEdgeStyles::default();
-    let mut strokes = super::StrokeBuffers::default();
+    let mut ink = jellyflow::EdgeInkPlan::new();
     let appearance = CanvasAppearance::default();
     let mut previous = None;
     for _ in 0..3 {
         let mut calls = [0; 3];
-        styles.clear();
-        styles.resolve(&frame, |target| {
-            calls[match target {
-                EdgeStyleTarget::Edge { .. } => 0,
-                EdgeStyleTarget::SummaryBracket { .. } => 1,
-                EdgeStyleTarget::SharedTrunk { .. } => 2,
-                _ => panic!("unexpected target {target:?}"),
-            }] += 1;
-            EdgeStyle::default().with_width(12.)
-        });
-        assert!(styles.corridor_half_width(&frame, &appearance, &mut strokes) >= 6.);
+        ink.resolve_frame_into(
+            &frame,
+            &appearance.theme.edges,
+            Default::default(),
+            super::scale_alpha,
+            |c| c.a > 0.,
+            |target| {
+                calls[match target {
+                    EdgeStyleTarget::Edge { .. } => 0,
+                    EdgeStyleTarget::SummaryBracket { .. } => 1,
+                    EdgeStyleTarget::SharedTrunk { .. } => 2,
+                    _ => panic!("unexpected target {target:?}"),
+                }] += 1;
+                EdgeStyle::default().with_width(12.)
+            },
+        );
+        assert!(ink.corridor_half_width_px() >= 6.);
         assert_eq!(calls, expected);
-        let storage = (styles.items.as_ptr(), styles.items.capacity());
+        let storage = [
+            ink.resting_edge(0).or_else(|| ink.elevated_edge(0)),
+            ink.summary_bracket(0),
+            ink.shared_trunk(0),
+        ]
+        .map(|slot| std::ptr::from_ref(slot.unwrap()));
         assert_eq!(*previous.get_or_insert(storage), storage);
     }
 }

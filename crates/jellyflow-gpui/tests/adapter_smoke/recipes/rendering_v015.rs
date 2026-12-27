@@ -447,10 +447,20 @@ fn group_resize_paints_its_handles_and_uses_the_live_bounds(cx: &mut TestAppCont
 
     let start = point(px(460.0), px(290.0));
     let resting = world_rect(100.0, 140.0, 360.0, 150.0);
-    let is_outline = |window: &gpui::Window, bounds: Bounds<Pixels>| {
-        window.painted_quads().iter().any(|q| {
-            matches!(q.border_style, gpui::BorderStyle::Dashed)
-                && q.bounds == bounds.scale(window.scale_factor())
+    // GPUI exposes painted quads, but not paths, in the test window. Track all four
+    // corners of the dashed outline through the resize handles painted on top.
+    let has_corners = |window: &gpui::Window, bounds: Bounds<Pixels>| {
+        let quads = window.painted_quads();
+        [
+            bounds.origin,
+            bounds.top_right(),
+            bounds.bottom_left(),
+            bounds.bottom_right(),
+        ]
+        .into_iter()
+        .all(|p| {
+            let p = p.scale(window.scale_factor());
+            quads.iter().any(|q| q.bounds.center() == p)
         })
     };
     vcx.update(|window, cx| {
@@ -460,7 +470,7 @@ fn group_resize_paints_its_handles_and_uses_the_live_bounds(cx: &mut TestAppCont
             part,
             CanvasPart::GroupResizeHandle(ResizeHandle::BottomRight)
         );
-        assert!(is_outline(
+        assert!(has_corners(
             window,
             c.canvas_rect_to_window(resting).unwrap()
         ));
@@ -486,11 +496,11 @@ fn group_resize_paints_its_handles_and_uses_the_live_bounds(cx: &mut TestAppCont
             c.source().read(cx).node(b).unwrap().pos,
             CanvasPoint::new(360.0, 230.0)
         );
-        assert!(is_outline(
+        assert!(has_corners(
             window,
             c.canvas_rect_to_window(resize.bounds).unwrap()
         ));
-        assert!(!is_outline(
+        assert!(!has_corners(
             window,
             c.canvas_rect_to_window(resting).unwrap()
         ));
