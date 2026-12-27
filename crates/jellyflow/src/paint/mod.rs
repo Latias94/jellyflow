@@ -13,6 +13,11 @@ pub use palette::*;
 pub type ConnectionPreviewKind = crate::EdgeKind;
 pub type EdgeInkStyle<C = Rgba8> = EdgeStyle<C>;
 pub mod vignette;
+mod visuals;
+pub use visuals::{
+    ExitingNodeStyle, IndicatorGeometry, MiniMapNodeInk, resolve_exiting_node_style,
+    resolve_indicator_geometry, resolve_minimap_node_ink, rounded_rect_outline_into,
+};
 
 pub use crate::stroke::{EdgeEmphasisMode, EdgeEmphasisScale};
 pub use crate::swr_cache::{RasterRequest, RasterSlot, SwrLookup, SwrRasterCache, SwrRequest};
@@ -24,7 +29,10 @@ pub use drop_preview::{
     DropPreviewFrameInputs, DropPreviewLabels, DropPreviewPrimitive, DropPreviewScene,
     DropPreviewStyle, build_drop_preview_primitives,
 };
-pub use edge_ink::{EdgeInkInput, EdgeInkPalette, ResolvedEdgeInk, resolve_edge_ink};
+pub use edge_ink::{
+    EdgeInkInput, EdgeInkPalette, EdgeInkPlan, EdgeInkPlanOptions, ResolvedEdgeInk,
+    resolve_edge_ink,
+};
 pub use edge_label_pass::{EdgeLabelFeedback, EdgeLabelPass, EdgeLabelPassScratch};
 pub use gradient_bands::{GradientBand, GradientBandBuilder};
 pub use interaction_overlay::{

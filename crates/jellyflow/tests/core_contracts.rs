@@ -77,3 +77,6 @@ mod placement;
 
 #[path = "core_contracts/styling.rs"]
 mod styling;
+
+#[path = "core_contracts/wave_1a.rs"]
+mod wave_1a;

@@ -1,8 +1,8 @@
 //! World-space path operations for SVG strokes at unit zoom.
 use super::{ResolvedSvgEdgeStyle, WorldInk};
 use crate::{
-    CanvasPoint, CanvasRect, EdgeCrossingGap, PathCommand, StrokeCap, StrokeCapPolicy,
-    StrokeWalkScratch, ViewPoint, ViewRect, ViewportTransform,
+    CanvasRect, PathCommand, StrokeCap, StrokeCapPolicy, StrokeWalkScratch, ViewPoint, ViewRect,
+    ViewportTransform,
 };
 use std::fmt::Write;
 use std::ops::Range;
@@ -18,90 +18,11 @@ pub(super) struct RibbonBuffers {
     sections: crate::RibbonScratch,
     bands: crate::GradientBandBuilder,
     outline: Vec<ViewPoint>,
+    fades: Vec<Range<f64>>,
     cuts: Vec<Range<f64>>,
     gaps: Vec<Range<f64>>,
     stops: Vec<f64>,
     data: String,
-}
-
-/// Replace only the crossed portion of each subpath, retaining every MoveTo.
-pub(super) fn bridge_path(
-    commands: &[PathCommand],
-    gaps: &[EdgeCrossingGap],
-    walk: &mut StrokeWalkScratch,
-    out: &mut Vec<PathCommand>,
-) {
-    out.clear();
-    let Some(total) =
-        crate::flatten_edge_path_to_screen_into(commands, ViewportTransform::default(), 0.1, walk)
-    else {
-        return;
-    };
-    crate::resolve_path_crossing_gaps_into(&walk.subpath_starts, total, gaps, &mut walk.gaps);
-    let mut base = 0.;
-    let mut first = 0;
-    for (last, end) in walk
-        .subpath_starts
-        .iter()
-        .copied()
-        .chain([(walk.screen_segments.len(), total)])
-    {
-        let path = &walk.screen_segments[first..last];
-        if path.is_empty() {
-            continue;
-        }
-        first = last;
-        let at = |d: f64| {
-            let mut x = base;
-            for &seg in path {
-                if x + seg.2 >= d {
-                    let p = crate::stroke::sample(seg, x, (d - x).clamp(0., seg.2)).point;
-                    return CanvasPoint::new(p.x, p.y);
-                }
-                x += seg.2;
-            }
-            let p = path.last().unwrap().1;
-            CanvasPoint::new(p.x, p.y)
-        };
-        out.push(PathCommand::MoveTo(at(base)));
-        let mut cursor = base;
-        let append = |from, to, out: &mut Vec<PathCommand>| {
-            if from >= to {
-                return;
-            }
-            let mut x = base;
-            for &(_, p, len) in path {
-                x += len;
-                if x >= to {
-                    break;
-                }
-                if x > from {
-                    out.push(PathCommand::LineTo(CanvasPoint::new(p.x, p.y)));
-                }
-            }
-            out.push(PathCommand::LineTo(at(to)));
-        };
-        for gap in walk.gaps.iter().filter(|g| g.start >= base && g.end <= end) {
-            append(cursor, gap.start, out);
-            let (a, b) = (at(gap.start), at(gap.end));
-            let (dx, dy) = (b.x - a.x, b.y - a.y);
-            let sign = if dx < 0. || (dx == 0. && dy < 0.) {
-                -1.
-            } else {
-                1.
-            };
-            let offset =
-                |p: CanvasPoint| CanvasPoint::new(p.x + sign * dy * 0.66, p.y - sign * dx * 0.66);
-            out.push(PathCommand::CubicTo {
-                control1: offset(a),
-                control2: offset(b),
-                to: b,
-            });
-            cursor = gap.end;
-        }
-        append(cursor, end, out);
-        base = end;
-    }
 }
 
 fn merge(cuts: &mut Vec<Range<f64>>) {
@@ -257,6 +178,7 @@ pub(super) fn paint_ribbons(
         bands,
         outline,
         cuts,
+        fades,
         gaps,
         stops,
         data,
@@ -275,18 +197,9 @@ pub(super) fn paint_ribbons(
     let start = style.stroke_width;
     let end = style.end_width.unwrap_or(start);
     let radius = |d: f64| 0.5 * (start + extra + (end - start) * (d / total) as f32);
-    let fades = if halo_crossing { &walk.gaps[..] } else { &[] };
-    stops.clear();
     cuts.clear();
-    if halo_crossing {
-        for fade in fades {
-            let cut = crate::halo_fade_boundaries(fade);
-            stops.extend([fade.start, cut.start, cut.end, fade.end]);
-            cuts.push(cut);
-        }
-    } else {
-        cuts.extend_from_slice(&walk.gaps);
-    }
+    cuts.extend_from_slice(&walk.gaps);
+    crate::prepare_crossing_fades_into(halo_crossing, cuts, fades, stops);
     for label in labels {
         let Some(rect) = label.to_view_rect(ViewportTransform::default()) else {
             continue;
@@ -475,6 +388,7 @@ impl BandPainter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{CanvasPoint, EdgeCrossingGap};
     use PathCommand::{LineTo, MoveTo};
     #[test]
     fn halo_does_not_erase_a_returning_segment_at_the_same_position() {
@@ -527,8 +441,9 @@ mod tests {
         ];
         let mut walk = StrokeWalkScratch::default();
         let mut out = Vec::new();
-        bridge_path(
+        crate::build_bridge_path_into(
             &commands,
+            ViewportTransform::default(),
             &[EdgeCrossingGap::new(p(9.), 0.45, 6.)],
             &mut walk,
             &mut out,
@@ -536,22 +451,25 @@ mod tests {
         assert_eq!(walk.gaps.len(), 1);
         assert_eq!(walk.gaps[0].end, 10.);
         assert!(matches!(out[2],PathCommand::CubicTo{to,..} if to==p(10.)));
-        assert_eq!(&out[3..], &commands[2..]);
+        // The core walker emits the exact segment endpoint after the cubic,
+        // even when the bridge ends precisely there.
+        assert_eq!(&out[3..], &commands[1..]);
         let coincident = [
             MoveTo(p(0.)),
             LineTo(p(10.)),
             MoveTo(p(10.)),
             LineTo(p(20.)),
         ];
-        bridge_path(
+        crate::build_bridge_path_into(
             &coincident,
+            ViewportTransform::default(),
             &[EdgeCrossingGap::new(p(9.), 0.45, 6.)],
             &mut walk,
             &mut out,
         );
         assert_eq!(walk.subpath_starts, [(1, 10.)]);
         assert_eq!(walk.gaps[0].end, 10.);
-        assert_eq!(&out[3..], &coincident[2..]);
+        assert_eq!(&out[3..], &coincident[1..]);
         let style = ResolvedSvgEdgeStyle::new(
             super::super::SvgEdgeStyle::new()
                 .with_cap(StrokeCap::Butt)

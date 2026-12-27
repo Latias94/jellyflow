@@ -876,6 +876,9 @@ impl<C> EdgeStyle<C> {
         }
         self
     }
+    pub(crate) fn resets(&self, field: EdgeStyleField) -> bool {
+        self.resets & (1 << field as u32) != 0
+    }
     /// Absent fields inherit unless reset. Explicit values (including false,
     /// zero opacity, solid dashes, disabled markers and halos) always win.
     #[must_use]
@@ -884,7 +887,7 @@ impl<C> EdgeStyle<C> {
         C: Copy,
     {
         let mut merged = *overrides;
-        let inherit = |field: EdgeStyleField| overrides.resets & (1 << field as u32) == 0;
+        let inherit = |field: EdgeStyleField| !overrides.resets(field);
         macro_rules! merge {
             ($($field:ident: $variant:ident),+ $(,)?) => { $(
                 if merged.$field.is_none() && inherit(EdgeStyleField::$variant) {
@@ -1043,6 +1046,16 @@ impl<'a> EdgeStyleTarget<'a> {
             Self::SummaryBracket { .. } => EdgeKind::Structural,
             Self::ConnectionPreview { kind, .. } => kind,
         }
+    }
+    /// Endpoint ports for a live authored edge or a preview, including free ends.
+    pub fn ports<S: crate::GraphSource + ?Sized>(
+        &self,
+        source: &S,
+    ) -> Option<(Option<PortId>, Option<PortId>)> {
+        self.preview_ports().or_else(|| {
+            let edge = source.edge(self.authored_edge()?)?;
+            Some((edge.source_anchor.port_id(), edge.target_anchor.port_id()))
+        })
     }
     pub fn preview_ports(&self) -> Option<(Option<PortId>, Option<PortId>)> {
         if let Self::ConnectionPreview {
