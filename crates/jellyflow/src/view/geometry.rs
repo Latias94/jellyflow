@@ -309,7 +309,7 @@ impl CanvasView {
             !rect_at(
                 node.pos,
                 node.origin,
-                node.sizing.resolve(node.resolved_measurement(size), size),
+                node.sizing.resolve_axes(node.axis_measurements(), size),
             )
             .is_positive_finite()
         }) {
@@ -348,9 +348,9 @@ impl CanvasView {
                 continue;
             }
             let measured = if invalidate {
-                None
+                [None; 2]
             } else {
-                node.resolved_measurement(fallback)
+                node.axis_measurements()
             };
             let expanded = self
                 .container_rect_overrides
@@ -360,7 +360,7 @@ impl CanvasView {
                     rect_at(
                         node.pos,
                         node.origin,
-                        node.sizing.resolve(measured, fallback),
+                        node.sizing.resolve_axes(measured, fallback),
                     )
                 });
             if !invalidate && node.expanded_rect == expanded {
@@ -515,7 +515,7 @@ impl CanvasView {
         }
         let port = source.port(port_id)?;
         let node_rect = self.node_rect(source, port.node)?;
-        handle_anchor_position(node_rect, None, port.resolved_side())
+        super::PortFallback::new(&port).anchor(node_rect)
     }
 
     /// Returns cached port geometry when measured by the adapter.

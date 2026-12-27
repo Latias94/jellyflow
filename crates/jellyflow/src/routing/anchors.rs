@@ -195,13 +195,13 @@ pub(crate) fn branch_endpoint(
         crate::BranchAttachment::Floating(strategy) => {
             return resolve_floating_anchor(rect, other, strategy, side);
         }
-        crate::BranchAttachment::BottomUnderline { inset_px, .. }
+        crate::BranchAttachment::BottomUnderline { .. }
             if attachment.applies_underline_at(
                 depth as usize,
                 matches!(side, HandlePosition::Left | HandlePosition::Right),
             ) =>
         {
-            endpoint.point.y = rect.bottom() - inset_px.clamp(0.0, rect.size.height);
+            endpoint.point.y = attachment.underline_y(rect);
         }
         _ => {}
     }

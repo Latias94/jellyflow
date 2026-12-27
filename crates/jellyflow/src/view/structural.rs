@@ -216,10 +216,25 @@ impl CanvasView {
         self.nodes.get_mut(&id).unwrap().branch = branch;
     }
 
-    pub(crate) fn branch_metadata(&self, id: NodeId) -> (u16, Option<NodeId>) {
+    /// Document depth and first branch below the root, independent of the focus root.
+    /// Standalone nodes have depth zero. Unknown nodes return None.
+    #[must_use]
+    pub fn branch_metadata(&self, id: NodeId) -> Option<(u16, Option<NodeId>)> {
         self.nodes
             .get(&id)
-            .map_or((0, None), |n| (n.branch.depth, n.branch.first))
+            .map(|n| (n.branch.depth, n.branch.first))
+    }
+
+    pub(crate) fn hierarchy_metadata(&self, id: NodeId) -> (Option<u16>, bool, Option<NodeId>) {
+        let Some(node) = self.nodes.get(&id) else {
+            return Default::default();
+        };
+        let in_tree = node.hierarchy_parent().is_some() || self.has_branch_children(id);
+        (
+            in_tree.then_some(node.branch.depth),
+            node.branch_summary.is_some(),
+            node.branch.first,
+        )
     }
 
     pub(crate) fn orientation_for(
@@ -429,7 +444,7 @@ impl CanvasView {
         }
         let vertical = axes.sibling_axis == crate::BranchAxis::Vertical;
         let underline = to.applies_underline_at(record.branch.depth as usize, vertical);
-        if underline
+        if (underline || layout_mode.is_radial())
             && let EdgeRoute::MindmapBranch { underline, .. }
             | EdgeRoute::OrganicTrunk { underline, .. } = &mut route
         {
@@ -439,14 +454,8 @@ impl CanvasView {
             && dragging_parent.is_none()
             && child_rect.left() > parent_rect.left()
         {
-            let inset = match to {
-                BranchAttachment::BottomUnderline { inset_px, .. } if underline => {
-                    inset_px.clamp(0.0, child_rect.size.height)
-                }
-                _ => 0.0,
-            };
             let target_y = if underline {
-                child_rect.bottom() - inset
+                to.underline_y(child_rect)
             } else {
                 child_rect.origin.y + child_rect.size.height * 0.5
             };
@@ -934,7 +943,7 @@ impl CanvasView {
             }
             let item = plan.push_bracket(id, parent, axes.growth_handle, path);
             item.shape = shape;
-            (item.branch_depth, item.root_branch) = self.branch_metadata(id);
+            (item.branch_depth, item.root_branch) = self.branch_metadata(id).unwrap_or_default();
             item.selected = self.selection.nodes.contains(&id);
         }
         plan.summary_brackets

@@ -68,6 +68,11 @@ pub struct NodeLayoutItem {
     pub container_collapsed: bool,
     pub collapsed_member_count: usize,
     pub has_branch_children: bool,
+    pub is_summary: bool,
+    /// Document depth including summary nodes, absent for standalone cards.
+    pub hierarchy_depth: Option<u16>,
+    /// A canonical measurement or authored fixed size is available on both axes.
+    pub measured: bool,
     /// Zero for a tree root or summary, absent for standalone cards.
     pub branch_depth: Option<u16>,
     /// First branch below the tree root, when available.
@@ -86,6 +91,17 @@ pub struct NodeLayoutItem {
 }
 
 impl NodeLayoutItem {
+    #[must_use]
+    pub const fn fold_badge_count(&self) -> Option<usize> {
+        if self.collapsed {
+            Some(self.collapsed_descendant_count)
+        } else if self.has_branch_children {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
     pub fn resolve_screen_rect_for_measured_size(&self, size: ViewSize) -> ViewRect {
         if !size.is_positive_finite() || !self.accepts_canonical_measurement() {
             return self.screen_rect();
@@ -398,7 +414,32 @@ pub struct EdgePaintItem {
     pub hover_progress: f32,
     pub emphasis_dim: f32,
     pub(crate) crossing_gaps: ArenaSpan,
-    pub(crate) paint: ArenaSpan,
+    pub(crate) paint: EdgePaintGeometry,
+}
+
+/// Resolved paint geometry. The segment span belongs to the current plan generation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EdgePaintGeometry {
+    pub target_side: HandlePosition,
+    pub has_underline_segment: bool,
+    pub(super) segments: ArenaSpan,
+}
+
+impl Default for EdgePaintGeometry {
+    fn default() -> Self {
+        Self {
+            target_side: HandlePosition::Left,
+            has_underline_segment: false,
+            segments: ArenaSpan::default(),
+        }
+    }
+}
+
+impl std::ops::Deref for EdgePaintItem {
+    type Target = EdgePaintGeometry;
+    fn deref(&self) -> &Self::Target {
+        &self.paint
+    }
 }
 
 impl EdgePaintItem {
@@ -421,6 +462,9 @@ impl EdgePaintItem {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct SharedTrunkPaintItem {
+    pub parent_branch_depth: Option<u16>,
+    pub parent_is_summary: bool,
+    pub root_branch: Option<NodeId>,
     pub group: TrunkGroupKey,
     pub geometry: TrunkGeometryKind,
     pub kind: EdgeKind,
@@ -437,6 +481,16 @@ pub struct SharedTrunkPaintItem {
     pub(super) commands: ArenaSpan,
     pub(super) crossing_gaps: ArenaSpan,
 }
+impl SharedTrunkPaintItem {
+    #[must_use]
+    pub const fn is_root_trunk(&self) -> bool {
+        matches!(self.kind, EdgeKind::Structural)
+            && !self.parent_is_summary
+            && matches!(self.parent_branch_depth, Some(0))
+            && self.root_branch.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrunkGeometryKind {
     OrthogonalFork { junction: CanvasPoint },
@@ -517,6 +571,7 @@ impl SummaryBracketPaintItem {
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct EdgePaintPlan {
+    pub edge_crossings: crate::EdgeCrossingPolicy,
     pub(super) scratch: super::edge_paint::EdgePaintScratch,
     pub(crate) generation: u64,
     pub(crate) dynamic_commands: std::sync::Arc<Vec<crate::PathCommand>>,
@@ -551,10 +606,12 @@ impl PartialEq for EdgePaintPlan {
             }
             copy
         };
-        self.resting_edges
-            .iter()
-            .map(normalize)
-            .eq(other.resting_edges.iter().map(normalize))
+        self.edge_crossings == other.edge_crossings
+            && self
+                .resting_edges
+                .iter()
+                .map(normalize)
+                .eq(other.resting_edges.iter().map(normalize))
             && self
                 .elevated_edges
                 .iter()
@@ -711,7 +768,7 @@ impl EdgePaintPlan {
         if item.generation != self.generation {
             return None;
         }
-        item.paint.get(&self.dynamic_paint_segments)
+        item.paint.segments.get(&self.dynamic_paint_segments)
     }
     pub fn crossing_gaps(&self, item: &EdgePaintItem) -> &[EdgeCrossingGap] {
         if item.generation != self.generation {
@@ -726,8 +783,7 @@ impl EdgePaintPlan {
         path: &EdgePath,
         query: &[crate::EdgePathSegment],
     ) -> EdgePathRef {
-        let commands =
-            std::sync::Arc::get_mut(&mut self.dynamic_commands).expect("exclusive command buffer");
+        let commands = std::sync::Arc::make_mut(&mut self.dynamic_commands);
         EdgePathRef::Dynamic(DynamicPath {
             generation: self.generation,
             label: path.label,
@@ -735,13 +791,21 @@ impl EdgePaintPlan {
             query: ArenaSpan::append(&mut self.dynamic_query_segments, query),
         })
     }
-    pub(crate) fn detach(&mut self, view: &CanvasView) {
+    /// Copy cached paths into this generation, leaving unresolved references available for retry.
+    /// Returns true once all paths are independent of the view.
+    pub fn detach(&mut self, view: &CanvasView) -> bool {
+        let mut complete = true;
         for i in 0..self.resting_edges.len() + self.elevated_edges.len() {
-            let item = if i < self.resting_edges.len() {
+            let n = self.resting_edges.len();
+            let item = if i < n {
                 self.resting_edges[i]
             } else {
-                self.elevated_edges[i - self.resting_edges.len()]
+                self.elevated_edges[i - n]
             };
+            if item.generation != self.generation {
+                complete = false;
+                continue;
+            }
             let path = match item.path {
                 EdgePathRef::Cached(e) => view
                     .edge_route(e)
@@ -749,20 +813,69 @@ impl EdgePaintPlan {
                 EdgePathRef::Structural(n) => view
                     .structural_route(n)
                     .map(|r| self.dynamic(&r.path, &r.flattened.segments)),
-                _ => None,
+                EdgePathRef::Dynamic(_) => continue,
             };
             if let Some(path) = path {
-                if i < self.resting_edges.len() {
-                    self.resting_edges[i].path = path
+                if i < n {
+                    self.resting_edges[i].path = path;
                 } else {
-                    self.elevated_edges[i - self.resting_edges.len()].path = path
+                    self.elevated_edges[i - n].path = path;
                 }
+            } else {
+                complete = false;
             }
         }
+        complete
+    }
+
+    /// Resolve an arena-backed path without consulting a live view.
+    pub fn path_detached(&self, item: &EdgePaintItem) -> Option<EdgePathView<'_>> {
+        if item.generation != self.generation {
+            return None;
+        }
+        let EdgePathRef::Dynamic(path) = item.path else {
+            return None;
+        };
+        path.resolve(self.generation, &self.dynamic_commands)
+    }
+
+    /// The final decorative line is excluded from interactive query geometry.
+    pub fn structural_underline_segment(
+        &self,
+        item: &EdgePaintItem,
+        view: &CanvasView,
+    ) -> Option<(CanvasPoint, CanvasPoint)> {
+        use crate::PathCommand::{CubicTo, LineTo, MoveTo};
+        if !item.has_underline_segment {
+            return None;
+        }
+        let [.., previous, LineTo(end)] = self.paint_commands(item, view)? else {
+            return None;
+        };
+        let (MoveTo(start) | LineTo(start) | CubicTo { to: start, .. }) = previous;
+        Some((*start, *end))
+    }
+
+    /// Bottom to top. Both bracket variants index the same summary bracket collection.
+    pub fn draw_order(&self) -> impl Iterator<Item = crate::EdgePaintOrderItem> + '_ {
+        use crate::EdgePaintOrderItem::*;
+        let brackets = |elevated| {
+            self.summary_brackets
+                .iter()
+                .enumerate()
+                .filter_map(move |(i, item)| (item.is_elevated() == elevated).then_some(i))
+        };
+        (0..self.shared_trunks.len())
+            .map(SharedTrunk)
+            .chain((0..self.resting_edges.len()).map(RestingEdge))
+            .chain(brackets(false).map(RestingBracket))
+            .chain((0..self.elevated_edges.len()).map(ElevatedEdge))
+            .chain(brackets(true).map(ElevatedBracket))
     }
     pub fn clear(&mut self) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.edge_crossings = crate::EdgeCrossingPolicy::Off;
         self.generation = NEXT.fetch_add(1, Ordering::Relaxed);
         self.dynamic_query_segments.clear();
         self.dynamic_paint_segments.clear();
@@ -826,6 +939,7 @@ impl ExitingNodeItem {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ExitingEdgeItem {
+    pub trunk_group: Option<TrunkGroupKey>,
     pub view_edge: crate::ViewEdgeId,
     pub reason: ExitGhostReason,
     pub kind: EdgeKind,
@@ -902,7 +1016,7 @@ impl EdgeCrossingGap {
             ..Self::new(point, fraction as f32, width_px)
         }
     }
-    pub(crate) fn fraction(self) -> f64 {
+    pub fn fraction(self) -> f64 {
         self.precise_fraction
             .filter(|v| *v as f32 == self.arc_fraction)
             .unwrap_or(f64::from(self.arc_fraction))

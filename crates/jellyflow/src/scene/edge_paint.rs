@@ -114,6 +114,7 @@ impl Trunks {
     }
     fn add(
         &mut self,
+        view: &CanvasView,
         plan: &mut EdgePaintPlan,
         item: &mut EdgePaintItem,
         port: Option<PortId>,
@@ -131,7 +132,12 @@ impl Trunks {
                 junction,
                 ends: [None; 2],
             });
+            let (parent_branch_depth, parent_is_summary, root_branch) =
+                view.hierarchy_metadata(group.parent);
             plan.shared_trunks.push(SharedTrunkPaintItem {
+                parent_branch_depth,
+                parent_is_summary,
+                root_branch,
                 group,
                 geometry: if family == TrunkFamily::ForkSpine {
                     TrunkGeometryKind::OrthogonalFork { junction }
@@ -260,6 +266,24 @@ impl CanvasView {
         viewport_size: ViewSize,
         presentation: &InteractionPresentation,
     ) -> EdgePaintPlan {
+        self.build_edge_paint_plan_with_options(
+            source,
+            viewport_size,
+            presentation,
+            EdgeLodPolicy::Full,
+            crate::EdgeCrossingPolicy::Off,
+        )
+    }
+
+    /// Resolve visible paths with explicit level-of-detail and crossing policies.
+    pub fn build_edge_paint_plan_with_options<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        viewport_size: ViewSize,
+        presentation: &InteractionPresentation,
+        lod_policy: EdgeLodPolicy,
+        crossings: crate::EdgeCrossingPolicy,
+    ) -> EdgePaintPlan {
         let view_rect = ViewRect::new(ViewPoint::default(), viewport_size);
         let mut budget = crate::view::FrameRouteBudget::default();
         budget.paint_margin = PAINT_MARGIN;
@@ -279,8 +303,8 @@ impl CanvasView {
             presentation,
             &scene_edges,
             view_rect.to_canvas_rect(self.viewport),
-            EdgeLodPolicy::Full,
-            crate::EdgeCrossingPolicy::Off,
+            lod_policy,
+            crossings,
             &mut plan,
         );
         plan
@@ -375,6 +399,7 @@ impl CanvasView {
     ) {
         let emphasis_reach = self.cached_emphasis(source);
         plan.clear();
+        plan.edge_crossings = crossings;
         let mut scratch = std::mem::take(&mut plan.scratch);
         let EdgePaintScratch {
             trunks,
@@ -407,7 +432,8 @@ impl CanvasView {
             let effective_source = route.effective_source;
             let effective_target = route.effective_target;
             let source_side = route.endpoints.source.position;
-            let (branch_depth, root_branch) = self.branch_metadata(facts.target);
+            let (branch_depth, root_branch) =
+                self.branch_metadata(facts.target).unwrap_or_default();
             let path = if live.edges.contains_key(&edge) {
                 plan.dynamic(&route.path, &route.flattened.segments)
             } else {
@@ -437,7 +463,11 @@ impl CanvasView {
                 emphasis_dim: f32::from(emphasis == NodeEmphasis::Dimmed),
                 generation: plan.generation,
                 crossing_gaps: Default::default(),
-                paint: Default::default(),
+                paint: super::items::EdgePaintGeometry {
+                    target_side: route.endpoints.target.position,
+                    has_underline_segment: false,
+                    segments: Default::default(),
+                },
                 trunk_group: None,
                 trunk_taper_ratio: 0.,
                 view_edge: crate::ViewEdgeId::Authored(edge),
@@ -474,6 +504,7 @@ impl CanvasView {
             }
             item.protect_interaction(presentation);
             trunks.add(
+                self,
                 plan,
                 &mut item,
                 facts.source_anchor.port_id(),
@@ -515,7 +546,7 @@ impl CanvasView {
                     continue;
                 };
                 let parent = route.parent;
-                let (branch_depth, root_branch) = self.branch_metadata(child);
+                let (branch_depth, root_branch) = self.branch_metadata(child).unwrap_or_default();
                 let selected = self.selection.structural_branches.contains(&child);
                 let hovered = presentation.hovered_structural_branch == Some(child);
                 let (simplified_lod, hide_markers, lod_opacity) =
@@ -528,7 +559,11 @@ impl CanvasView {
                     emphasis_dim: f32::from(emphasis == NodeEmphasis::Dimmed),
                     generation: plan.generation,
                     crossing_gaps: Default::default(),
-                    paint: Default::default(),
+                    paint: super::items::EdgePaintGeometry {
+                        target_side: route.endpoints.target.position,
+                        has_underline_segment: route.underline_end.is_some(),
+                        segments: Default::default(),
+                    },
                     trunk_group: None,
                     trunk_taper_ratio: 0.,
                     view_edge: crate::ViewEdgeId::Structural(child),
@@ -561,7 +596,7 @@ impl CanvasView {
                     continue;
                 }
                 item.protect_interaction(presentation);
-                trunks.add(plan, &mut item, None, route.trunk_segment);
+                trunks.add(self, plan, &mut item, None, route.trunk_segment);
                 if selected || hovered || emphasis == NodeEmphasis::Highlighted {
                     plan.elevated_edges.push(item);
                 } else {
@@ -1288,8 +1323,8 @@ impl EdgePaintPlan {
         } else {
             &self.elevated_edges[index - n]
         };
-        if item.paint != Default::default() {
-            return item.paint;
+        if item.paint.segments != Default::default() {
+            return item.paint.segments;
         }
         let Some(commands) = self.paint_commands(item, view) else {
             return Default::default();
@@ -1306,7 +1341,7 @@ impl EdgePaintPlan {
         } else {
             &mut self.elevated_edges[index - n]
         };
-        item.paint = span;
+        item.paint.segments = span;
         span
     }
 }

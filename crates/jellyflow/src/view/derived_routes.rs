@@ -1,8 +1,8 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    CanvasPoint, CanvasRect, EdgeAnchor, EdgeId, EdgeRoute, GraphId, GraphSource, HandlePosition,
-    NodeId, PortGeometry,
+    CanvasPoint, CanvasRect, EdgeAnchor, EdgeId, EdgeRoute, GraphId, GraphSource, NodeId,
+    PortGeometry,
 };
 
 use super::geometry::{MEASURE_GEOMETRY_EPSILON, sizes_close};
@@ -173,12 +173,19 @@ pub(super) fn relative_port_offset(
     anchor: EdgeAnchor,
     rect: CanvasRect,
     measured: Option<PortGeometry>,
-    fallback: HandlePosition,
+    fallback: super::PortFallback,
 ) -> Option<CanvasPoint> {
     anchor.port_id()?;
     measured.map_or_else(
-        || CanvasRect::new(CanvasPoint::default(), rect.size).side_anchor(fallback, 0.5),
-        |port| port.rect_in_node.side_anchor(port.anchor.position, 0.5),
+        || {
+            fallback
+                .anchor(CanvasRect::new(CanvasPoint::default(), rect.size))
+                .map(|p| p.point)
+        },
+        |port| {
+            crate::handle_anchor_position(port.rect_in_node, None, port.anchor.position)
+                .map(|p| p.point)
+        },
     )
 }
 
@@ -476,13 +483,13 @@ impl CanvasView {
                 src_anchor,
                 src_rect,
                 measured(src_anchor, src_node, src_rect),
-                fp.src_port_side.unwrap_or(HandlePosition::Right),
+                fp.src_port,
             ),
             dst_port_offset: relative_port_offset(
                 dst_anchor,
                 dst_rect,
                 measured(dst_anchor, dst_node, dst_rect),
-                fp.dst_port_side.unwrap_or(HandlePosition::Left),
+                fp.dst_port,
             ),
             route: fp.route,
         })

@@ -80,6 +80,9 @@ impl<N, E, P> Graph<N, E, P> {
                     node: port.node,
                 });
             }
+            if !port.valid_fallback_ratio() {
+                errors.push(GraphValidationError::InvalidPortFallbackRatio(id));
+            }
             if port.key.trim().is_empty() {
                 errors.push(GraphValidationError::EmptyPortKey(id));
             } else if !seen_port_keys.insert((port.node, port.key.as_str())) {
@@ -235,6 +238,8 @@ pub enum GraphValidationError {
     MissingPortOwner { port: PortId, node: NodeId },
     #[error("port {0} has an empty key")]
     EmptyPortKey(PortId),
+    #[error("port {0} fallback ratio must be finite and within [0, 1]")]
+    InvalidPortFallbackRatio(PortId),
     #[error("node {node} has duplicate port key {key:?}")]
     DuplicatePortKey { node: NodeId, key: String },
     #[error("edge map key {key} does not match embedded edge id {embedded}")]

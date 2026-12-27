@@ -777,10 +777,8 @@ impl CanvasView {
                     rect_at(
                         next,
                         node.origin,
-                        node.sizing.resolve(
-                            node.resolved_measurement(self.default_node_size),
-                            self.default_node_size,
-                        ),
+                        node.sizing
+                            .resolve_axes(node.axis_measurements(), self.default_node_size),
                     )
                 });
             if node.pos == next && node.expanded_rect == expanded {

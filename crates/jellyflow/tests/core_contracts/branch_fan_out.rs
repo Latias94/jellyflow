@@ -280,6 +280,7 @@ fn outline_handles_and_node_topology_follow_visible_tree() {
 #[test]
 fn invalid_underline_is_rejected_and_forks_require_compatible_normals() {
     let invalid = BranchAttachment::BottomUnderline {
+        baseline_ratio: None,
         min_depth: 0,
         inset_px: f32::NAN,
     };
@@ -504,6 +505,7 @@ fn invalid_attachment_preserves_last_mode_and_allows_orientation_changes() {
     for inset_px in [f32::NAN, -1.] {
         let mut profile = CanvasProfile::mindmap_derived();
         let invalid = derived(BranchAttachment::BottomUnderline {
+            baseline_ratio: None,
             min_depth: 0,
             inset_px,
         });

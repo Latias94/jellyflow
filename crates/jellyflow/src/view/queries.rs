@@ -4,7 +4,7 @@ use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewPoint, ViewRect};
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::interaction::InteractionPresentation;
 use crate::policy::GraphPolicy;
-use crate::routing::{EdgeEndpointPosition, FlattenedEdgePath, handle_anchor_position};
+use crate::routing::{EdgeEndpointPosition, FlattenedEdgePath};
 use crate::scene::CanvasHitTarget;
 use crate::store::{GraphSource, PortFacts};
 use crate::viewport::ViewportTransform;
@@ -713,10 +713,7 @@ impl CanvasView {
         if let Some(measured) = geometry {
             return Some((measured.anchor, Some(measured.bounds)));
         }
-        Some((
-            handle_anchor_position(node_rect, None, port.resolved_side())?,
-            None,
-        ))
+        Some((super::PortFallback::new(port).anchor(node_rect)?, None))
     }
 
     /// Returns the closest port admitted by [`Self::ports_near`].

@@ -14,6 +14,7 @@ fn serde_roundtrips_v1_geometry_and_graph_changes() {
     let pos = CanvasPoint::new(-40.0, 32.0);
     let rect = CanvasRect::new(pos, CanvasSize::new(240.0, 160.0));
     let sizing = NodeSizing {
+        fallback: None,
         width: AxisSize::fixed(170.0),
         height: AxisSize::range(Some(30.0), Some(160.0)),
     };

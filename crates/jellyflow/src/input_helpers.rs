@@ -1,5 +1,152 @@
 //! Host-neutral reducers for one input batch and document-scoped graph paste.
-use crate::{DocumentKey, FxHashMap};
+use crate::{
+    CanvasInput, DocumentKey, FxHashMap, GesturePhase, PinchSample, PointerButton, PointerSample,
+    ViewDelta, ViewPoint, ViewSize,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TouchId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchPhase {
+    Start,
+    Move,
+    End,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Contact {
+    id: TouchId,
+    pos: ViewPoint,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+enum TouchState {
+    #[default]
+    Idle,
+    Pointer(Contact),
+    Pinch([Contact; 2]),
+    Remaining(Contact),
+}
+
+/// Translates up to two contacts without allocating. Dispatch the returned events in order.
+/// Additional contacts are ignored. After a pinch the remaining finger can start another
+/// pinch but cannot resume a cancelled pointer gesture or produce a stray click.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TouchGestureTranslator {
+    state: TouchState,
+}
+
+impl TouchGestureTranslator {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            state: TouchState::Idle,
+        }
+    }
+
+    #[must_use]
+    pub fn translate(
+        &mut self,
+        id: TouchId,
+        phase: TouchPhase,
+        pos: ViewPoint,
+        viewport_size: ViewSize,
+        timestamp_secs: f64,
+    ) -> [Option<CanvasInput>; 2] {
+        use TouchPhase::{Cancel, End, Move, Start};
+        use TouchState::{Idle, Pinch, Pointer, Remaining};
+        let contact = Contact { id, pos };
+        let pointer = || {
+            PointerSample::new(
+                pos,
+                PointerButton::Left,
+                Default::default(),
+                viewport_size,
+                timestamp_secs,
+                1,
+            )
+        };
+        let center =
+            |a: ViewPoint, b: ViewPoint| ViewPoint::new(a.x.midpoint(b.x), a.y.midpoint(b.y));
+        let pinch = |point, phase| {
+            CanvasInput::Pinch(PinchSample::new(point, 1., viewport_size).with_phase(phase))
+        };
+        if !pos.is_finite() && matches!(phase, Start | Move) {
+            return [None, None];
+        }
+        let event = match (self.state, phase) {
+            (Idle, Start) => {
+                self.state = Pointer(contact);
+                CanvasInput::PointerDown(pointer())
+            }
+            (Pointer(first) | Remaining(first), Start) if first.id != id => {
+                let cancel = matches!(self.state, Pointer(_)).then_some(CanvasInput::PointerCancel);
+                self.state = Pinch([first, contact]);
+                let start = pinch(center(first.pos, pos), GesturePhase::Start);
+                return if cancel.is_some() {
+                    [cancel, Some(start)]
+                } else {
+                    [Some(start), None]
+                };
+            }
+            (Pointer(first), Move) if first.id == id => {
+                self.state = Pointer(contact);
+                CanvasInput::PointerMove(pointer())
+            }
+            (Pointer(first), End | Cancel) if first.id == id => {
+                self.state = Idle;
+                if phase == End && pos.is_finite() {
+                    CanvasInput::PointerUp(pointer())
+                } else {
+                    CanvasInput::PointerCancel
+                }
+            }
+            (Remaining(first), _) if first.id == id => {
+                self.state = if matches!(phase, End | Cancel) {
+                    Idle
+                } else {
+                    Remaining(contact)
+                };
+                return [None, None];
+            }
+            (Pinch(mut pair), Move | End | Cancel) => {
+                let Some(i) = pair.iter().position(|finger| finger.id == id) else {
+                    return [None, None];
+                };
+                let other = pair[1 - i];
+                let old_center = center(pair[i].pos, other.pos);
+                if phase == Move {
+                    let old_span = pair[i].pos.distance_to(other.pos);
+                    let scale = pos.distance_to(other.pos) / old_span;
+                    let scale = if scale.is_finite() && scale > 0. {
+                        scale
+                    } else {
+                        1.
+                    };
+                    let pan = ViewDelta::between(old_center, center(pos, other.pos));
+                    if !pan.is_finite() {
+                        return [None, None];
+                    }
+                    pair[i] = contact;
+                    self.state = Pinch(pair);
+                    // The engine applies pan after scaling, so pivot around the previous centroid.
+                    CanvasInput::Pinch(
+                        PinchSample::new(old_center, scale, viewport_size)
+                            .with_pan_delta(pan)
+                            .with_phase(GesturePhase::Update),
+                    )
+                } else {
+                    self.state = Remaining(other);
+                    pinch(old_center, GesturePhase::End)
+                }
+            }
+            _ => return [None, None],
+        };
+        [Some(event), None]
+    }
+}
 
 /// Reduce raw input once per batch, before dispatching any canvas shortcuts.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

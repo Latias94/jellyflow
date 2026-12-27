@@ -12,6 +12,8 @@ use crate::{
 #[non_exhaustive]
 pub struct GestureSettings {
     pub structural_edge_delete_detaches_branch: bool,
+    pub double_click_timeout_secs: f64,
+    pub double_click_slop_px: f32,
     pub node_drag_threshold_px: f32,
     pub connection_drag_threshold_px: f32,
     pub canvas_drag_threshold_px: f32,
@@ -35,6 +37,8 @@ pub struct GestureSettings {
 impl Default for GestureSettings {
     fn default() -> Self {
         Self {
+            double_click_timeout_secs: 0.5,
+            double_click_slop_px: 6.0,
             node_drag_threshold_px: 4.0,
             connection_drag_threshold_px: 4.0,
             canvas_drag_threshold_px: 5.0,
@@ -615,6 +619,8 @@ pub struct SceneSettings {
     pub show_bend_handles: bool,
     pub draggable_edge_labels: bool,
     pub show_reconnect_knobs: bool,
+    pub reconnect_knob_min_span_px: f32,
+    pub reconnect_knob_inset_px: f32,
     pub side_anchor_fan_out: SideAnchorFanOutPolicy,
     pub edge_crossings: EdgeCrossingPolicy,
     pub offscreen_indicators: OffscreenIndicatorPolicy,
@@ -653,6 +659,8 @@ impl Default for SceneSettings {
             show_bend_handles: true,
             draggable_edge_labels: true,
             show_reconnect_knobs: true,
+            reconnect_knob_min_span_px: 48.0,
+            reconnect_knob_inset_px: 14.0,
             side_anchor_fan_out: SideAnchorFanOutPolicy::Off,
             edge_crossings: EdgeCrossingPolicy::Off,
             offscreen_indicators: OffscreenIndicatorPolicy::Off,
@@ -697,6 +705,8 @@ impl SceneSettings {
             min_resize_handle_extent_px: self.min_resize_handle_extent_px,
             show_bend_handles: self.show_bend_handles,
             show_reconnect_knobs: self.show_reconnect_knobs,
+            reconnect_knob_min_span_px: self.reconnect_knob_min_span_px,
+            reconnect_knob_inset_px: self.reconnect_knob_inset_px,
             edge_crossings: self.edge_crossings,
             ..RenderLayoutOptions::default()
         }
@@ -882,6 +892,26 @@ impl Default for CanvasProfile {
 }
 
 impl CanvasProfile {
+    /// Increase hit targets and motion tolerances for finger input on a logical-pixel canvas.
+    #[must_use]
+    pub fn with_touch_defaults(mut self) -> Self {
+        self.connection.node_connect_handle_visibility =
+            NodeConnectHandleVisibility::HoveredOrSelected;
+        self.connection.node_handle_trigger = ConnectTriggerMode::ClickEmitOrDrag;
+        // Only node handles emit quick-create events. Ports arm a tap-to-connect gesture.
+        self.connection.port_trigger = ConnectTriggerMode::ClickOrDrag;
+        self.connection.node_connect_handle_hit_radius_px = 22.0;
+        self.scene.min_node_hit_size_px = Some(44.0);
+        self.scene.min_measured_port_hit_size_px = Some(44.0);
+        self.scene.handle_hit_radius_px = 22.0;
+        self.scene.edge_pick_radius_px = 16.0;
+        self.gestures.node_drag_threshold_px = 10.0;
+        self.gestures.connection_drag_threshold_px = 10.0;
+        self.gestures.canvas_drag_threshold_px = 10.0;
+        self.gestures.double_click_slop_px = 16.0;
+        self
+    }
+
     /// Free placement with persistent document coordinates and device-aware scrolling.
     #[must_use]
     pub fn spatial_hypertext() -> Self {

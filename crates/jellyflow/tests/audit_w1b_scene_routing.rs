@@ -224,6 +224,7 @@ fn svg_fork_opacity_and_underline_knockouts() {
     view.set_structural_connectors(StructuralConnectorMode::derived_with_attachment(
         EdgeRoute::fork_spine(),
         BranchAttachment::BottomUnderline {
+            baseline_ratio: None,
             min_depth: 0,
             inset_px: 0.,
         },

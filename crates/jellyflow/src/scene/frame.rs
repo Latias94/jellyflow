@@ -295,6 +295,11 @@ pub struct FramePlan {
 }
 
 impl FramePlan {
+    /// Copy cached edge paths into the frame. Returns false if a route is missing.
+    pub fn detach(&mut self, view: &crate::CanvasView) -> bool {
+        self.edge_plan.detach(view)
+    }
+
     pub(crate) fn handle_radius(&self) -> f32 {
         self.hit_plan.geometry.handle_radius
     }
@@ -633,6 +638,17 @@ impl CanvasView {
                 visible_edges: std::mem::take(&mut mount.visible_edges),
                 ..Default::default()
             };
+            // The first canonical report may exactly match the fallback. Geometry stays
+            // reusable, but the mounted item now has a measurement.
+            if !out.measurement_delta.nodes.is_empty() {
+                for item in layout
+                    .foreground_nodes
+                    .iter_mut()
+                    .chain(&mut layout.backdrop_nodes)
+                {
+                    item.measured |= self.node_size(item.id).is_some();
+                }
+            }
             // A full sync already verified the spatial diff for unversioned
             // sources. Re-read non-spatial card flags without querying the grid.
             if mount.revisions.is_none() {

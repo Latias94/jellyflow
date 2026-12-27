@@ -398,6 +398,7 @@ fn fragment_builders_preserve_payloads_and_import_into_another_document() {
 fn centered_paste_resolves_ranges_and_rejects_malformed_fragments_atomically() {
     let card = node(1, point(40.0, 50.0))
         .with_sizing(NodeSizing {
+            fallback: None,
             width: AxisSize::range(Some(10.0), None),
             height: AxisSize::range(None, Some(0.5)),
         })

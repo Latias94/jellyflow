@@ -276,6 +276,16 @@ pub struct OutlineRow {
     pub is_focus_root: bool,
 }
 
+/// Index into the corresponding collection on an edge paint plan, in painter order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgePaintOrderItem {
+    SharedTrunk(usize),
+    RestingEdge(usize),
+    RestingBracket(usize),
+    ElevatedEdge(usize),
+    ElevatedBracket(usize),
+}
+
 /// Port bounds reported by a native UI layout pass in node-local canvas coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeasuredPort {
@@ -283,6 +293,35 @@ pub struct MeasuredPort {
     /// Port rectangle relative to the owning node's top-left corner, in canvas units.
     pub rect_in_node: CanvasRect,
     pub side: HandlePosition,
+}
+
+impl MeasuredPort {
+    /// Convert logical screen pixels to canvas units relative to the node's top left.
+    #[must_use]
+    pub fn from_view_rect(
+        id: PortId,
+        side: HandlePosition,
+        screen_rect: crate::ViewRect,
+        node_screen_origin: crate::ViewPoint,
+        zoom: f32,
+    ) -> Option<Self> {
+        if !zoom.is_finite() || zoom <= 0. || !screen_rect.is_positive_finite() {
+            return None;
+        }
+        let offset = crate::ViewDelta::between(node_screen_origin, screen_rect.origin);
+        let rect_in_node = CanvasRect::new(
+            CanvasPoint::new(offset.x / zoom, offset.y / zoom),
+            CanvasSize::new(
+                screen_rect.size.width / zoom,
+                screen_rect.size.height / zoom,
+            ),
+        );
+        rect_in_node.is_positive_finite().then_some(Self {
+            id,
+            side,
+            rect_in_node,
+        })
+    }
 }
 
 /// Cached canvas-space geometry for one port.
@@ -393,15 +432,49 @@ impl InternalNode {
             .filter(|_| self.measured_axes == [true; 2])
     }
 
-    fn resolved_measurement(&self, fallback: CanvasSize) -> Option<CanvasSize> {
-        let mut size = self.canonical_size?;
-        if !self.measured_axes[0] {
-            size.width = fallback.width;
+    fn axis_measurements(&self) -> [Option<f32>; 2] {
+        [
+            self.canonical_size
+                .filter(|_| self.measured_axes[0])
+                .map(|s| s.width),
+            self.canonical_size
+                .filter(|_| self.measured_axes[1])
+                .map(|s| s.height),
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PortFallback {
+    side: HandlePosition,
+    ratio: Option<f32>,
+}
+
+impl PortFallback {
+    fn new(port: &crate::PortFacts<'_>) -> Self {
+        Self {
+            side: port.resolved_side(),
+            ratio: port.fallback_ratio,
         }
-        if !self.measured_axes[1] {
-            size.height = fallback.height;
-        }
-        Some(size)
+    }
+
+    fn for_anchor<S: GraphSource + ?Sized>(
+        source: &S,
+        anchor: EdgeAnchor,
+        side: HandlePosition,
+    ) -> Self {
+        anchor
+            .port_id()
+            .and_then(|id| source.port(id))
+            .as_ref()
+            .map_or(Self { side, ratio: None }, Self::new)
+    }
+
+    fn anchor(&self, rect: CanvasRect) -> Option<EdgeEndpointPosition> {
+        Some(EdgeEndpointPosition {
+            point: rect.side_anchor(self.side, self.ratio.unwrap_or(0.5))?,
+            position: self.side,
+        })
     }
 }
 
@@ -422,8 +495,8 @@ struct EdgeRouteFingerprint {
     interaction_width: Option<f32>,
     hidden: bool,
     document_hidden: bool,
-    src_port_side: Option<HandlePosition>,
-    dst_port_side: Option<HandlePosition>,
+    src_port: PortFallback,
+    dst_port: PortFallback,
 }
 
 // Selection and pointer capture can invalidate click targets while a drag still needs
