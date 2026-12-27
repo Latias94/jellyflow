@@ -53,8 +53,9 @@ pub use engine::{
     PaneId, PublishHitsOutcome, ViewStateMismatch, ViewportTimerAction,
 };
 pub use export::{
-    SvgEdgeStyle, SvgExportCallbacks, SvgExportOptions, SvgExportScope, SvgNodeOverride,
-    SvgTextDirection, SvgTextMeasurer, export_svg, export_svg_with, export_svg_with_callbacks,
+    LabelKnockoutScope, SvgEdgeStyle, SvgExportCallbacks, SvgExportOptions, SvgExportScope,
+    SvgNodeOverride, SvgTextDirection, SvgTextMeasurer, export_svg, export_svg_with,
+    export_svg_with_callbacks,
 };
 pub use geometry::{
     CanvasPoint, CanvasRect, CanvasSize, PopoverPlacement, ViewDelta, ViewInsets, ViewPoint,
@@ -112,14 +113,17 @@ pub use paint::{
     CanvasChromeStyle, ConnectHandleGlyph, ConnectHandleVisualStyle, ConnectionPreviewKind,
     ContainerHullOverride, ContainerHullStyle, DropPreviewFrameInputs, DropPreviewLabels,
     DropPreviewPrimitive, DropPreviewScene, DropPreviewStyle, EdgeHalo, EdgeInkInput,
-    EdgeInkPalette, EdgeInkStyle, EdgeLabelFeedback, EdgeLabelPass, EdgeLabelPassScratch,
-    EdgeStyle, EdgeStyleField, EdgeStyleTarget, GradientBand, GradientBandBuilder,
-    InteractionOverlayScene, LabelKnockout, MinHitSizes, MiniMapNodeStyle, MiniMapShadow,
-    MiniMapStyle, NodeChromeHint, OffscreenIndicatorStyle, OverlayLayer, OverlayPrimitive,
-    OverlayRenderHints, ResolvedEdgeInk, RibbonMeshBuilder, RibbonMeshOptions, RibbonVertex,
-    VignetteTrapezoid, build_drop_preview_primitives, build_interaction_overlay_primitives,
-    build_vignette_trapezoids, concentric_radius, concentric_radius_for_rect,
-    resolve_container_hull, resolve_edge_ink, should_dim_edge_label, walk_even_odd_scanlines,
+    EdgeInkPalette, EdgeInkPlan, EdgeInkPlanOptions, EdgeInkStyle, EdgeLabelFeedback,
+    EdgeLabelPass, EdgeLabelPassScratch, EdgeStyle, EdgeStyleField, EdgeStyleTarget,
+    ExitingNodeStyle, GradientBand, GradientBandBuilder, IndicatorGeometry,
+    InteractionOverlayScene, LabelKnockout, MinHitSizes, MiniMapNodeInk, MiniMapNodeStyle,
+    MiniMapShadow, MiniMapStyle, NodeChromeHint, OffscreenIndicatorStyle, OverlayLayer,
+    OverlayPrimitive, OverlayRenderHints, ResolvedEdgeInk, RibbonMeshBuilder, RibbonMeshOptions,
+    RibbonVertex, VignetteTrapezoid, build_drop_preview_primitives,
+    build_interaction_overlay_primitives, build_vignette_trapezoids, concentric_radius,
+    concentric_radius_for_rect, resolve_container_hull, resolve_edge_ink,
+    resolve_exiting_node_style, resolve_indicator_geometry, resolve_minimap_node_ink,
+    rounded_rect_outline_into, should_dim_edge_label, walk_even_odd_scanlines,
 };
 pub use policy::{
     ConnectionDecision, ConnectionEndpoint, ConnectionMode, ConnectionRejection,

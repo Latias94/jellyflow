@@ -3,7 +3,7 @@
 //! Resolves stroke widths, role colors, gradients, opacity/dimming, halos, dashes,
 //! animation state, markers, and endpoint backoffs in one pass without UI crate dependencies.
 
-use crate::paint::{EdgeHalo, EdgeStyle};
+use crate::paint::{EdgeHalo, EdgeStyle, EdgeStyleTarget};
 use crate::stroke::{
     EdgeStrokePrepareOptions, EdgeVisualOptions, EdgeVisualRole, StrokeCap,
     halo_total_extra_width_px, resolve_edge_visual_spec, resolve_edge_visual_state,
@@ -590,8 +590,8 @@ impl<C> ResolvedEdgeInk<C> {
 pub fn resolve_edge_ink<C: Copy + PartialEq>(
     input: EdgeInkInput<C>,
     palette: &EdgeInkPalette<C>,
-    scale_alpha: impl Fn(C, f32) -> C,
-    is_visible: impl Fn(C) -> bool,
+    mut scale_alpha: impl FnMut(C, f32) -> C,
+    mut is_visible: impl FnMut(C) -> bool,
 ) -> Option<ResolvedEdgeInk<C>> {
     let default_width = positive_finite(Some(input.default_width_px)).unwrap_or(2.0);
     let base_width = positive_finite(input.style.width).unwrap_or(default_width);
@@ -759,6 +759,233 @@ pub fn resolve_edge_ink<C: Copy + PartialEq>(
         visible_ink,
         moving,
     })
+}
+
+/// Per-frame settings shared by every ink layer in a pane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct EdgeInkPlanOptions {
+    pub default_width_px: f32,
+    pub emphasis_mode: crate::EdgeEmphasisMode,
+    pub dimmed_edge_opacity: f32,
+    pub reduce_motion: bool,
+    pub elapsed_secs: f64,
+}
+
+impl Default for EdgeInkPlanOptions {
+    fn default() -> Self {
+        Self {
+            default_width_px: 2.,
+            emphasis_mode: crate::EdgeEmphasisMode::Default,
+            dimmed_edge_opacity: 0.2,
+            reduce_motion: false,
+            elapsed_secs: 0.,
+        }
+    }
+}
+
+impl EdgeInkPlanOptions {
+    #[must_use]
+    pub const fn with_default_width_px(mut self, width: f32) -> Self {
+        self.default_width_px = width;
+        self
+    }
+    #[must_use]
+    pub const fn with_emphasis_mode(mut self, mode: crate::EdgeEmphasisMode) -> Self {
+        self.emphasis_mode = mode;
+        self
+    }
+    #[must_use]
+    pub const fn with_dimmed_edge_opacity(mut self, opacity: f32) -> Self {
+        self.dimmed_edge_opacity = opacity;
+        self
+    }
+    #[must_use]
+    pub const fn with_motion(mut self, reduce_motion: bool, elapsed_secs: f64) -> Self {
+        self.reduce_motion = reduce_motion;
+        self.elapsed_secs = elapsed_secs;
+        self
+    }
+}
+
+/// Reuse one plan per pane. Indices match the corresponding frame slices,
+/// including slots whose ink could not be resolved.
+#[derive(Debug)]
+pub struct EdgeInkPlan<C> {
+    groups: crate::TrunkStyleAccumulator<C>,
+    styles: Vec<EdgeStyle<C>>,
+    exiting_trunks: Vec<Option<ResolvedEdgeInk<C>>>,
+    exiting_edges: Vec<Option<ResolvedEdgeInk<C>>>,
+    shared_trunks: Vec<Option<ResolvedEdgeInk<C>>>,
+    resting_edges: Vec<Option<ResolvedEdgeInk<C>>>,
+    elevated_edges: Vec<Option<ResolvedEdgeInk<C>>>,
+    summary_brackets: Vec<Option<ResolvedEdgeInk<C>>>,
+    connection_preview: Option<ResolvedEdgeInk<C>>,
+    corridor_half_width_px: f32,
+}
+
+impl<C> Default for EdgeInkPlan<C> {
+    fn default() -> Self {
+        Self {
+            groups: Default::default(),
+            styles: Vec::new(),
+            exiting_trunks: Vec::new(),
+            exiting_edges: Vec::new(),
+            shared_trunks: Vec::new(),
+            resting_edges: Vec::new(),
+            elevated_edges: Vec::new(),
+            summary_brackets: Vec::new(),
+            connection_preview: None,
+            corridor_half_width_px: 0.,
+        }
+    }
+}
+
+impl<C> EdgeInkPlan<C> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn exiting_trunk(&self, i: usize) -> Option<&ResolvedEdgeInk<C>> {
+        self.exiting_trunks.get(i)?.as_ref()
+    }
+    pub fn exiting_edge(&self, i: usize) -> Option<&ResolvedEdgeInk<C>> {
+        self.exiting_edges.get(i)?.as_ref()
+    }
+    pub fn shared_trunk(&self, i: usize) -> Option<&ResolvedEdgeInk<C>> {
+        self.shared_trunks.get(i)?.as_ref()
+    }
+    pub fn resting_edge(&self, i: usize) -> Option<&ResolvedEdgeInk<C>> {
+        self.resting_edges.get(i)?.as_ref()
+    }
+    pub fn elevated_edge(&self, i: usize) -> Option<&ResolvedEdgeInk<C>> {
+        self.elevated_edges.get(i)?.as_ref()
+    }
+    pub fn summary_bracket(&self, i: usize) -> Option<&ResolvedEdgeInk<C>> {
+        self.summary_brackets.get(i)?.as_ref()
+    }
+    pub fn connection_preview(&self) -> Option<&ResolvedEdgeInk<C>> {
+        self.connection_preview.as_ref()
+    }
+    pub fn corridor_half_width_px(&self) -> f32 {
+        self.corridor_half_width_px
+    }
+    pub fn accumulator(&self) -> &crate::TrunkStyleAccumulator<C> {
+        &self.groups
+    }
+}
+
+impl<C: Copy + PartialEq> EdgeInkPlan<C> {
+    /// Resolve each host target once. Only live legs need their overrides cached
+    /// between the consensus pass and the final junction pass.
+    pub fn resolve_frame_into(
+        &mut self,
+        frame: &crate::FramePlan,
+        palette: &EdgeInkPalette<C>,
+        options: EdgeInkPlanOptions,
+        mut scale_alpha: impl FnMut(C, f32) -> C,
+        mut is_visible: impl FnMut(C) -> bool,
+        mut resolve_style: impl FnMut(EdgeStyleTarget<'_>) -> EdgeStyle<C>,
+    ) {
+        let zoom = frame.viewport.zoom;
+        let width = positive_finite(Some(options.default_width_px)).unwrap_or(2.);
+        let plan = &frame.edge_plan;
+        let presentation = &frame.presentation;
+        let mut resolve = |input: EdgeInkInput<C>| {
+            let reduced = input.reduce_motion || options.reduce_motion;
+            resolve_edge_ink(
+                input
+                    .with_emphasis_mode(options.emphasis_mode)
+                    .with_dimmed_edge_opacity(options.dimmed_edge_opacity)
+                    .with_motion(reduced, options.elapsed_secs),
+                palette,
+                &mut scale_alpha,
+                &mut is_visible,
+            )
+        };
+        self.groups.retain_frame_exits(frame);
+        self.exiting_trunks.clear();
+        for item in &frame.exiting_trunks {
+            let style = resolve_style(EdgeStyleTarget::ExitingTrunk { item });
+            let mut ink = resolve(self.groups.exiting_trunk_input(item, style, zoom, width));
+            if let Some(ink) = &mut ink {
+                self.groups.finish_stem(&item.trunk, ink);
+            }
+            self.exiting_trunks.push(ink);
+        }
+        self.exiting_edges.clear();
+        for item in &frame.exiting_edges {
+            let style = resolve_style(EdgeStyleTarget::ExitingEdge { item });
+            let mut ink = resolve(self.groups.exiting_edge_input(item, style, zoom, width));
+            if let Some(ink) = &mut ink {
+                self.groups.join_exiting_leg(item, ink);
+            }
+            self.exiting_edges.push(ink);
+        }
+
+        self.groups.clear();
+        self.styles.clear();
+        for item in plan.resting_edges.iter().chain(&plan.elevated_edges) {
+            let style = resolve_style(EdgeStyleTarget::from_edge_item(item, presentation));
+            self.styles.push(style);
+            self.groups.record_edge_item(
+                item,
+                style,
+                palette.base_color(item.kind, item.proxied),
+                width,
+            );
+        }
+        let mut corridor = 0_f32;
+        self.shared_trunks.clear();
+        for item in &plan.shared_trunks {
+            let style = resolve_style(EdgeStyleTarget::from_trunk(item));
+            let mut ink = resolve(self.groups.resolve(item, style, zoom, width));
+            if let Some(ink) = &mut ink {
+                self.groups.finish_stem(item, ink);
+                corridor = corridor.max(ink.corridor_half_width_px());
+            }
+            self.shared_trunks.push(ink);
+        }
+        let (resting, elevated) = self.styles.split_at(plan.resting_edges.len());
+        for (items, styles, out) in [
+            (&plan.resting_edges, resting, &mut self.resting_edges),
+            (&plan.elevated_edges, elevated, &mut self.elevated_edges),
+        ] {
+            out.clear();
+            for (item, &style) in items.iter().zip(styles) {
+                let mut ink = resolve(EdgeInkInput::from_edge_item(
+                    item,
+                    presentation,
+                    style,
+                    zoom,
+                    width,
+                ));
+                if let Some(ink) = &mut ink {
+                    self.groups.join_leg(item, ink);
+                    corridor = corridor.max(ink.corridor_half_width_px());
+                }
+                out.push(ink);
+            }
+        }
+        self.corridor_half_width_px = corridor;
+        self.summary_brackets.clear();
+        for item in &plan.summary_brackets {
+            let style = resolve_style(EdgeStyleTarget::from_summary_bracket(item));
+            self.summary_brackets
+                .push(resolve(EdgeInkInput::from_summary_bracket(
+                    item, style, zoom, width,
+                )));
+        }
+        self.connection_preview = presentation
+            .connection_preview
+            .as_ref()
+            .filter(|p| p.path.is_some())
+            .and_then(|p| {
+                let style = resolve_style(EdgeStyleTarget::from_connection_preview(p));
+                resolve(EdgeInkInput::from_connection_preview(
+                    p, style, palette, zoom, width,
+                ))
+            });
+    }
 }
 
 #[cfg(test)]

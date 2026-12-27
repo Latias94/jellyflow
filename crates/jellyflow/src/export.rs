@@ -412,6 +412,17 @@ pub enum SvgTextDirection {
     Auto,
 }
 
+/// Which wires a measured edge label may cut through.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LabelKnockoutScope {
+    /// Cut every intersecting stroke, including trunks and brackets.
+    #[default]
+    AllIntersectingInk,
+    /// Cut only the authored edge that owns the label.
+    OwnEdge,
+}
+
 /// Styles and layer switches for a world-space SVG snapshot. Invalid numeric options use defaults.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -426,6 +437,7 @@ pub struct SvgExportOptions {
     pub grid_major_color: crate::Rgba8,
     pub include_edges: bool,
     pub include_labels: bool,
+    pub label_knockout_scope: LabelKnockoutScope,
     /// Opts custom node bodies into the default label pass.
     pub include_custom_node_labels: bool,
     pub include_hulls: bool,
@@ -455,6 +467,7 @@ impl Default for SvgExportOptions {
             grid_major_color: surface.grid_major,
             include_edges: true,
             include_labels: true,
+            label_knockout_scope: LabelKnockoutScope::default(),
             include_custom_node_labels: false,
             include_hulls: true,
             stroke_color: "#64748b".into(),
@@ -472,6 +485,12 @@ impl Default for SvgExportOptions {
 }
 
 impl SvgExportOptions {
+    #[must_use]
+    pub const fn with_label_knockout_scope(mut self, scope: LabelKnockoutScope) -> Self {
+        self.label_knockout_scope = scope;
+        self
+    }
+
     #[must_use]
     pub fn with_edge_crossings(mut self, policy: crate::EdgeCrossingPolicy) -> Self {
         self.edge_crossings = policy;
@@ -962,6 +981,7 @@ fn paint_edges<S: GraphSource + ?Sized>(
                 &leg,
                 options,
                 SvgPathTag {
+                    owner: edge.authored_edge(),
                     gaps: plan.crossing_gaps(edge),
                     markers: [
                         effective_source_marker,
@@ -986,24 +1006,28 @@ fn paint_edges<S: GraphSource + ?Sized>(
     for (slot, t) in plan.shared_trunks.iter().enumerate() {
         let base = groups.base(t.group);
         let (common_color, (dash, phase)) = css[&t.group];
-        let color = common_color.unwrap_or(fallback_color);
         let mut custom = callbacks.resolve(crate::EdgeStyleTarget::from_trunk(t));
-        custom.stroke_width = custom.stroke_width.or(base.width);
-        custom.end_width = custom.end_width.or(base.end_width);
-        custom.opacity = custom.opacity.or(base.opacity);
-        custom.cap = custom.cap.or(base.cap);
-        if custom.dash_array.is_none() {
-            custom.dash_array = dash.map(str::to_owned);
-            custom.dash_offset = phase;
+        let overrides = custom.ink;
+        custom.ink = crate::EdgeStyle::merge_over_retained(&base, &overrides);
+        custom.stroke_width = custom.stroke_width.or(custom.ink.width);
+        custom.end_width = custom.end_width.or(custom.ink.end_width);
+        custom.opacity = custom.opacity.or(custom.ink.opacity);
+        custom.cap = custom.cap.or(custom.ink.cap);
+        // A CSS consensus may have no corresponding typed color or dash.
+        let color = common_color
+            .filter(|_| !overrides.resets(crate::EdgeStyleField::Color))
+            .unwrap_or(fallback_color);
+        if custom.stroke_color.is_none() {
+            custom.stroke_color = overrides.color.map(|c| c.to_css_rgba());
         }
-        custom.ink.source_marker_color = custom
-            .ink
-            .source_marker_color
-            .or(custom.ink.marker_color)
-            .or(base.source_marker_color);
-        custom.ink.marker_color = custom.ink.marker_color.or(base.marker_color);
-        custom.ink.source_marker = custom.ink.source_marker.or(base.source_marker);
-        custom.ink.marker_scale = custom.ink.marker_scale.or(base.marker_scale);
+        if custom.dash_array.is_none() {
+            if let Some(pattern) = overrides.dash {
+                custom.dash_array = pattern.map(|(a, b)| format!("{a} {b}"));
+            } else if !overrides.resets(crate::EdgeStyleField::Dash) {
+                custom.dash_array = dash.map(str::to_owned);
+                custom.dash_offset = phase;
+            }
+        }
         let mut style = ResolvedSvgEdgeStyle::new(custom, color);
         let w = style.stroke_width;
         let joint = w + (style.end_width.unwrap_or(w) - w) * t.stem_taper_ratio;
@@ -1012,7 +1036,7 @@ fn paint_edges<S: GraphSource + ?Sized>(
             1.,
             marker,
             style.ink.marker_scale.unwrap_or(1.),
-            style.ink.source_backoff_px.max(base.source_backoff_px)
+            style.ink.source_backoff_px.max(0.)
                 + if marker == EdgeMarkerKind::None {
                     0.
                 } else {
@@ -1080,11 +1104,8 @@ fn paint_edges<S: GraphSource + ?Sized>(
         }
         if opacity < 1. {
             // A composite may consume only the contiguous resting prefix directly
-            // adjacent to this trunk. Other trunks and brackets are barriers too.
-            if style.gradient_end_color.is_none()
-                && slot + 1 == plan.shared_trunks.len()
-                && plan.summary_brackets.is_empty()
-            {
+            // adjacent to this trunk. Brackets follow the entire resting prefix.
+            if style.gradient_end_color.is_none() && slot + 1 == plan.shared_trunks.len() {
                 for (i, item) in items.iter().take(resting_count).enumerate() {
                     let leg = style_at(i);
                     if item.trunk_group != Some(t.group)
@@ -1105,7 +1126,25 @@ fn paint_edges<S: GraphSource + ?Sized>(
             }
         }
     }
-    for bracket in &plan.summary_brackets {
+    // Trunks and any composited prefix were emitted together above.
+    for entry in plan.draw_order().skip(plan.shared_trunks.len() + grouped) {
+        use crate::EdgePaintOrderItem::*;
+        let bracket = match entry {
+            SharedTrunk(_) => unreachable!("trunks form the first layer"),
+            RestingEdge(i) | ElevatedEdge(i) => {
+                let slot = if matches!(entry, ElevatedEdge(_)) {
+                    resting_count + i
+                } else {
+                    i
+                };
+                let joint = items[slot]
+                    .trunk_group
+                    .and_then(|g| joints.get(&g).copied());
+                paint_leg(scene, slot, joint, false);
+                continue;
+            }
+            RestingBracket(i) | ElevatedBracket(i) => &plan.summary_brackets[i],
+        };
         if !scope.includes_node(view, bracket.summary_node) {
             continue;
         }
@@ -1131,16 +1170,45 @@ fn paint_edges<S: GraphSource + ?Sized>(
             tag,
         );
     }
-    for (slot, edge) in items.iter().enumerate() {
-        if slot >= grouped {
-            paint_leg(
-                scene,
-                slot,
-                edge.trunk_group.and_then(|g| joints.get(&g).copied()),
-                false,
-            );
-        }
+}
+
+fn paint_vignette(svg: &mut String, bounds: CanvasRect, options: &SvgExportOptions) {
+    let Some(v) = options.canvas_background.and_then(|bg| bg.vignette) else {
+        return;
+    };
+    let [r, g, b, a] = v.color;
+    if a == 0 || !v.strength.is_finite() || v.strength <= 0. {
+        return;
     }
+    let Some(panels) = bounds
+        .to_view_rect(ViewportTransform::default())
+        .and_then(|rect| crate::build_vignette_trapezoids(rect, v.extent_ratio))
+    else {
+        return;
+    };
+    let opacity = v.strength.min(1.) * f32::from(a) / 255.;
+    svg.push_str("<defs>\n");
+    for (i, panel) in panels.iter().enumerate() {
+        let [outer, _, _, inner] = panel.vertices;
+        // Project the inward stop onto the normal of the outer edge.
+        let (x2, y2) = if i % 2 == 0 {
+            (outer.x, inner.y)
+        } else {
+            (inner.x, outer.y)
+        };
+        writeln!(svg, r#"<linearGradient id="jf-vignette-{i}" gradientUnits="userSpaceOnUse" x1="{}" y1="{}" x2="{x2}" y2="{y2}"><stop offset="0" stop-color="rgb({r},{g},{b})" stop-opacity="{opacity}"/><stop offset="1" stop-color="rgb({r},{g},{b})" stop-opacity="0"/></linearGradient>"#, outer.x, outer.y).unwrap();
+    }
+    svg.push_str("</defs>\n<g data-layer=\"vignette\">\n");
+    for (i, panel) in panels.iter().enumerate() {
+        let [a, b, c, d] = panel.vertices;
+        writeln!(
+            svg,
+            r#"<polygon points="{},{} {},{} {},{} {},{}" fill="url(#jf-vignette-{i})"/>"#,
+            a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y
+        )
+        .unwrap();
+    }
+    svg.push_str("</g>\n");
 }
 
 fn paint_grid(svg: &mut String, bounds: CanvasRect, options: &SvgExportOptions) {
@@ -1285,6 +1353,7 @@ impl SvgScene {
             rect_element(&mut svg, bounds, background, None, 0);
         }
         paint_grid(&mut svg, bounds, options);
+        paint_vignette(&mut svg, bounds, options);
         if let Some(clip) = scope.clip() {
             svg.push_str(
                 "<defs><clipPath id=\"jf-export-clip\" clipPathUnits=\"userSpaceOnUse\">\n",
@@ -1393,22 +1462,35 @@ struct ExportLabel {
 
 #[derive(Default)]
 struct LabelKnockouts {
-    rects: Vec<CanvasRect>,
+    rects: Vec<(EdgeId, CanvasRect)>,
     index: HierarchicalSpatialIndex<usize>,
 }
 
 impl LabelKnockouts {
-    fn push(&mut self, rect: CanvasRect) {
+    fn push(&mut self, owner: EdgeId, rect: CanvasRect) {
         self.index.upsert(self.rects.len(), rect);
-        self.rects.push(rect);
+        self.rects.push((owner, rect));
     }
 
-    fn overlapping(&self, bounds: CanvasRect, pad: f32) -> Vec<CanvasRect> {
+    fn overlapping(
+        &self,
+        bounds: CanvasRect,
+        pad: f32,
+        scope: LabelKnockoutScope,
+        owner: Option<EdgeId>,
+    ) -> Vec<CanvasRect> {
+        if scope == LabelKnockoutScope::OwnEdge && owner.is_none() {
+            return Vec::new();
+        }
         let mut candidates = self.index.query_rect(bounds.expand(pad).unwrap_or(bounds));
         candidates.sort_unstable();
         candidates
             .into_iter()
-            .filter_map(|slot| self.rects[slot].expand(pad))
+            .map(|slot| self.rects[slot])
+            .filter(|(edge, _)| {
+                scope == LabelKnockoutScope::AllIntersectingInk || Some(*edge) == owner
+            })
+            .filter_map(|(_, rect)| rect.expand(pad))
             .filter(|rect| rect.intersects(bounds))
             .collect()
     }
@@ -1491,7 +1573,7 @@ fn edge_labels<S: GraphSource + ?Sized>(
         text_element(output, center, &label.text, font_size, options);
         output.push_str("</g>\n");
         include_canvas_rect(bounds, rect);
-        knockouts.push(rect);
+        knockouts.push(label.edge, rect);
     }
     knockouts
 }
@@ -1638,6 +1720,7 @@ fn text_element(
 }
 
 struct SvgPathTag<'a> {
+    owner: Option<EdgeId>,
     attribute: &'a str,
     id: &'a str,
     key: &'a str,
@@ -1653,6 +1736,7 @@ impl<'a> SvgPathTag<'a> {
             attribute,
             id,
             key,
+            owner: None,
             markers: [EdgeMarkerKind::None; 2],
             source_backoff: 0.,
             target_backoff: 0.,
@@ -1673,6 +1757,7 @@ fn paint_path(
     tag: SvgPathTag<'_>,
 ) {
     let SvgPathTag {
+        owner,
         attribute,
         id,
         key,
@@ -1690,8 +1775,14 @@ fn paint_path(
         options.edge_crossings,
         crate::EdgeCrossingPolicy::Halo { .. }
     ) && !gaps.is_empty();
-    let commands = if bridge {
-        bridge_path(commands, gaps, &mut scratch.walk, &mut scratch.bridge);
+    let commands = if bridge
+        && crate::build_bridge_path_into(
+            commands,
+            ViewportTransform::default(),
+            gaps,
+            &mut scratch.walk,
+            &mut scratch.bridge,
+        ) {
         &scratch.bridge[..]
     } else {
         commands
@@ -1756,7 +1847,7 @@ fn paint_path(
         .ink
         .label_knockout
         .padding()
-        .map(|p| knockouts.overlapping(paint_bounds, p))
+        .map(|p| knockouts.overlapping(paint_bounds, p, options.label_knockout_scope, owner))
         .unwrap_or_default();
     let needs_mask = !local_knockouts.is_empty()
         && (marker_bounds
@@ -2053,7 +2144,7 @@ fn marker_geometry(output: &mut String, shape: &crate::MarkerShape) {
     }
 }
 mod vector_stroke;
-use vector_stroke::{DashPattern, RibbonPaint, SvgStrokeScratch, bridge_path, paint_ribbons};
+use vector_stroke::{DashPattern, RibbonPaint, SvgStrokeScratch, paint_ribbons};
 struct WorldInk {
     shaft: String,
     trim: f64,

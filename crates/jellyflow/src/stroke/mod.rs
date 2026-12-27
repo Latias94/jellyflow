@@ -1187,6 +1187,23 @@ struct Junction<C> {
     plain: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RetainedLegJunction {
+    width_px: f32,
+    backoff_px: f32,
+}
+
+impl RetainedLegJunction {
+    fn apply<C>(self, ink: &mut crate::ResolvedEdgeInk<C>) {
+        ink.width_px = self.width_px;
+        ink.shared_leg = true;
+        ink.end_width_px = ink.width_at(1.);
+        ink.tapered = true;
+        ink.source_marker = EdgeMarkerKind::None;
+        ink.source_backoff_px = self.backoff_px;
+    }
+}
+
 /// Resting style consensus is independent of LOD, feedback and paint order.
 #[derive(Debug, Clone)]
 pub struct TrunkStyleAccumulator<C> {
@@ -1194,7 +1211,9 @@ pub struct TrunkStyleAccumulator<C> {
     junctions: FxHashMap<TrunkGroupKey, Junction<C>>,
     retained: FxHashMap<TrunkGroupKey, EdgeStyle<C>>,
     edges: FxHashMap<crate::ViewEdgeId, EdgeStyle<C>>,
+    edge_groups: FxHashMap<crate::ViewEdgeId, TrunkGroupKey>,
     exiting_edges: FxHashMap<crate::ViewEdgeId, EdgeStyle<C>>,
+    exiting_leg_junctions: FxHashMap<crate::ViewEdgeId, RetainedLegJunction>,
 }
 impl<C> Default for TrunkStyleAccumulator<C> {
     fn default() -> Self {
@@ -1203,7 +1222,9 @@ impl<C> Default for TrunkStyleAccumulator<C> {
             junctions: FxHashMap::default(),
             retained: FxHashMap::default(),
             edges: FxHashMap::default(),
+            edge_groups: FxHashMap::default(),
             exiting_edges: FxHashMap::default(),
+            exiting_leg_junctions: FxHashMap::default(),
         }
     }
 }
@@ -1213,6 +1234,7 @@ impl<C: Copy + PartialEq> TrunkStyleAccumulator<C> {
     }
     pub fn clear(&mut self) {
         self.edges.clear();
+        self.edge_groups.clear();
         self.groups.clear();
         self.junctions.clear();
     }
@@ -1220,11 +1242,25 @@ impl<C: Copy + PartialEq> TrunkStyleAccumulator<C> {
     /// the pane-local accumulator, keyed by the same identities as ExitingScene.
     pub fn retain_frame_exits(&mut self, frame: &crate::FramePlan) {
         self.retain_exits(&frame.exiting_trunks);
-        self.exiting_edges
-            .retain(|key, _| frame.exiting_edges.iter().any(|e| e.view_edge == *key));
+        let exiting =
+            |key: &crate::ViewEdgeId| frame.exiting_edges.iter().any(|e| e.view_edge == *key);
+        self.exiting_edges.retain(|key, _| exiting(key));
+        self.exiting_leg_junctions.retain(|key, _| exiting(key));
         for ghost in &frame.exiting_edges {
             if let Some(style) = self.edges.get(&ghost.view_edge) {
                 self.exiting_edges.insert(ghost.view_edge, *style);
+                self.exiting_leg_junctions.remove(&ghost.view_edge);
+            }
+            if let Some(group) = self.edge_groups.get(&ghost.view_edge)
+                && let Some(joint) = self.junctions.get(group)
+            {
+                self.exiting_leg_junctions.insert(
+                    ghost.view_edge,
+                    RetainedLegJunction {
+                        width_px: joint.width,
+                        backoff_px: joint.backoff,
+                    },
+                );
             }
         }
     }
@@ -1240,12 +1276,23 @@ impl<C: Copy + PartialEq> TrunkStyleAccumulator<C> {
             .get(&ghost.view_edge)
             .copied()
             .unwrap_or_default();
-        EdgeInkInput::from_styled_exiting_edge(
-            ghost,
-            EdgeStyle::merge_over_retained(&base, &overrides),
-            zoom,
-            width,
-        )
+        let mut style = EdgeStyle::merge_over_retained(&base, &overrides);
+        if ghost.trunk_group.is_some() || self.exiting_leg_junctions.contains_key(&ghost.view_edge)
+        {
+            style.source_marker = None;
+            style.source_backoff_px = 0.;
+        }
+        EdgeInkInput::from_styled_exiting_edge(ghost, style, zoom, width)
+    }
+    /// Restore the last live junction even if siblings still own the stem.
+    pub fn join_exiting_leg(
+        &self,
+        ghost: &crate::ExitingEdgeItem,
+        ink: &mut crate::ResolvedEdgeInk<C>,
+    ) {
+        if let Some(joint) = self.exiting_leg_junctions.get(&ghost.view_edge) {
+            joint.apply(ink);
+        }
     }
     pub fn exiting_trunk_input(
         &self,
@@ -1294,6 +1341,7 @@ impl<C: Copy + PartialEq> TrunkStyleAccumulator<C> {
         retained.width.get_or_insert(width);
         self.edges.insert(item.view_edge, retained);
         if let Some(key) = item.trunk_group {
+            self.edge_groups.insert(item.view_edge, key);
             self.record(key, style, fallback, width);
         }
     }
@@ -1422,13 +1470,12 @@ impl<C: Copy + PartialEq> TrunkStyleAccumulator<C> {
             .trunk_group
             .and_then(|g| self.junctions.get(&g).copied())
         {
-            ink.width_px = joint.width;
             ink.matching_junction = joint.plain && joint.color == ink.start_color;
-            ink.shared_leg = true;
-            ink.end_width_px = ink.width_at(1.);
-            ink.tapered = true;
-            ink.source_marker = EdgeMarkerKind::None;
-            ink.source_backoff_px = joint.backoff;
+            let retained = RetainedLegJunction {
+                width_px: joint.width,
+                backoff_px: joint.backoff,
+            };
+            retained.apply(ink);
         }
     }
 }

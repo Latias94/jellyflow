@@ -576,3 +576,80 @@ fn organic_crossings_ghosts_and_group_styles_reuse_storage() {
         }
     }
 }
+
+#[test]
+fn warmed_edge_ink_plan_reuses_moving_layered_and_exiting_frames() {
+    let mut graph: Graph = Graph::new();
+    let mut pair = |y| {
+        let root = graph.add_node(card(40., y));
+        [y - 65., y + 65.].map(|top| {
+            let child = graph.add_node(card(400., top));
+            graph.add_edge(
+                Edge::with_anchors(
+                    root,
+                    EdgeAnchor::side(HandlePosition::Right),
+                    child,
+                    EdgeAnchor::side(HandlePosition::Left),
+                    (),
+                )
+                .with_route(EdgeRoute::organic_trunk()),
+            )
+        })
+    };
+    let live = pair(140.);
+    let exiting = pair(390.);
+    let mut store = GraphStore::new(graph);
+    let mut profile = CanvasProfile::default();
+    profile.motion.exit_ghost.enabled = true;
+    let mut engine = CanvasEngine::new(profile);
+    let mut host = Host::default();
+    host.draw(&mut engine, &store);
+    let mut selection = Selection::default();
+    selection.edges.insert(live[0]);
+    engine.set_selection(&store, selection);
+    host.draw(&mut engine, &store);
+    let layered = std::mem::take(&mut host.frame);
+    store.delete([], exiting);
+    engine.sync(&store);
+    host.draw(&mut engine, &store);
+    assert_eq!(host.frame.exiting_trunks.len(), 1);
+    assert_eq!(host.frame.exiting_edges.len(), 2);
+    let palette = EdgeInkPalette::new(0, 1);
+    let mut ink = EdgeInkPlan::new();
+    let mut outline = Vec::new();
+    for i in 0..32 {
+        let frame = if i % 3 == 0 { &layered } else { &host.frame };
+        let options = EdgeInkPlanOptions::default().with_motion(false, i as f64 / 60.);
+        let count = allocations(|| {
+            ink.resolve_frame_into(
+                frame,
+                &palette,
+                options,
+                |c, _| c,
+                |_| true,
+                |_| {
+                    EdgeStyle::new()
+                        .with_taper(6., 2.)
+                        .with_dash(5., 4.)
+                        .with_animated(true)
+                },
+            );
+            rounded_rect_outline_into(
+                ViewRect::new(ViewPoint::new(i as f32, 0.), SIZE),
+                8.,
+                &mut outline,
+            );
+        });
+        assert!(ink.resting_edge(0).unwrap().moving);
+        assert!(ink.elevated_edge(0).unwrap().shared_leg);
+        assert!(ink.shared_trunk(0).is_some());
+        if i % 3 != 0 {
+            assert!(!ink.exiting_trunk(0).unwrap().moving);
+            let leg = ink.exiting_edge(0).unwrap();
+            assert!(leg.shared_leg && !leg.moving);
+        }
+        if i >= 6 {
+            assert_eq!(count, 0, "frame {i}");
+        }
+    }
+}
