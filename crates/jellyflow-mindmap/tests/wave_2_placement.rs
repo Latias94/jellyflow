@@ -276,3 +276,50 @@ fn controlled_and_factory_container_drops_share_placement() {
         }
     }
 }
+
+#[test]
+fn document_planning_preserves_single_axis_measurement_from_sizes_from_view() {
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(topic().with_fixed_width(120.));
+    let mut view = CanvasView::new();
+    let policy = MindmapPolicy::default().with_layout(MindmapLayout::TopDown);
+    view.set_default_node_size(policy.default_card_size);
+    view.sync_graph(&graph);
+    view.set_node_geometry(
+        &graph,
+        root,
+        CanvasRect::new(CanvasPoint::default(), CanvasSize::new(120., 80.)),
+        None,
+        MeasurementKind::Canonical,
+    );
+    graph.nodes.get_mut(&root).unwrap().sizing = NodeSizing::auto();
+    view.sync_graph(&graph);
+    assert_eq!(
+        view.canonical_axis_measured_size(root),
+        Some((None, Some(80.)))
+    );
+
+    let geometry = LayoutGeometry::sizes_from_view(&view);
+    assert_eq!(
+        geometry
+            .sizes_only()
+            .resolve_node_size(root, graph.nodes[&root].sizing, policy.default_card_size)
+            .height,
+        80.
+    );
+    let child = NodeId::new();
+    let command = MindmapCommand::InsertChild {
+        parent: root,
+        new_node: PendingNodeSpec::new(child, CanvasSize::new(100., 60.)),
+        side: Some(BranchSide::Auto),
+    };
+    let mut scratch = LayoutScratch::default();
+    let plan = plan_mindmap_command(&graph, &policy, &geometry, &mut scratch, &command).unwrap();
+    let root_pos = plan
+        .preview_positions
+        .get(&root)
+        .copied()
+        .unwrap_or(graph.nodes[&root].pos);
+    let child_pos = plan.preview_positions[&child];
+    assert_eq!(child_pos.y - root_pos.y, 80. + policy.spacing.ranksep);
+}

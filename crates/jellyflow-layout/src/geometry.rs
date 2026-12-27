@@ -187,6 +187,34 @@ impl LayoutGeometry {
         node.sizing.resolve_axes(axes, self.default_node_size)
     }
 
+    /// Resolve a node's size from atomic or single-axis canonical measurements,
+    /// falling back to `fallback` for any unmeasured auto axis.
+    #[must_use]
+    pub fn resolve_node_size(
+        &self,
+        id: NodeId,
+        sizing: jellyflow::NodeSizing,
+        fallback: CanvasSize,
+    ) -> CanvasSize {
+        let axes = self
+            .measured_axes(id, self.node_sizes.get(&id).copied())
+            .unwrap_or_default();
+        sizing.resolve_axes(axes, fallback)
+    }
+
+    /// Clone only canonical node measurements (including single-axis partial
+    /// measurements) and `default_node_size`, stripping pane-local visibility,
+    /// projections, origin, and measured port contacts.
+    #[must_use]
+    pub fn sizes_only(&self) -> Self {
+        Self {
+            default_node_size: self.default_node_size,
+            node_sizes: self.node_sizes.clone(),
+            partial_node_sizes: self.partial_node_sizes.clone(),
+            ..Self::default()
+        }
+    }
+
     /// Captures canonical measurements, measured port contacts, and effective fold and focus
     /// visibility. Synchronize `view` with `source` before calling this method.
     #[must_use]

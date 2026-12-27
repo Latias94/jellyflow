@@ -206,12 +206,7 @@ fn try_placements<S: GraphSource + ?Sized>(
         if id == target {
             focus = Some(i);
         }
-        let measured = geometry
-            .node_sizes
-            .get(&id)
-            .copied()
-            .filter(|size| size.is_positive_finite());
-        let size = node.sizing.resolve(measured, policy.default_card_size);
+        let size = geometry.resolve_node_size(id, node.sizing, policy.default_card_size);
         let (ox, oy) = normalized_origin(node.origin);
         let start = node_bounds_checked(node.pos, size, node.origin)
             .ok_or(Failure::InvalidGeometry)?

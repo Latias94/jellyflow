@@ -941,3 +941,54 @@ fn coincident_normal_edges_keep_request_order_across_batch_boundaries() {
         assert!(route.points.len() >= 2);
     }
 }
+
+#[test]
+fn timeline_collapsed_container_preserves_single_axis_measurement() {
+    use jellyflow_layout::{TimelineItemSpec, TimelineOptions, TimelinePosition};
+
+    let mut graph: Graph = Graph::new();
+    let container = graph.add_node(
+        Node::container_frame(
+            "frame",
+            CanvasRect::new(CanvasPoint::default(), CanvasSize::new(140.0, 60.0)),
+            (),
+        )
+        .with_origin((0.5, 0.5))
+        .with_sizing(NodeSizing::fixed_height(60.0))
+        .with_collapsed(true),
+    );
+    let _member = graph.add_node(card(10.0, 10.0).with_container(container));
+
+    let mut view = CanvasView::new();
+    view.sync_graph(&graph);
+    view.set_node_geometry(
+        &graph,
+        container,
+        CanvasRect::new(CanvasPoint::default(), CanvasSize::new(140.0, 60.0)),
+        None,
+        MeasurementKind::Canonical,
+    );
+    graph.nodes.get_mut(&container).unwrap().sizing = NodeSizing::auto();
+    view.sync_graph(&graph);
+    assert_eq!(
+        view.canonical_axis_measured_size(container),
+        Some((Some(140.0), None))
+    );
+
+    let geometry = LayoutGeometry::sizes_from_view(&view)
+        .with_default_node_size(CanvasSize::new(260.0, 120.0))
+        .with_collapsed_containers([(container, CanvasSize::new(140.0, 44.0))]);
+    let options = TimelineOptions::default().with_items([TimelineItemSpec::new(
+        container,
+        0,
+        TimelinePosition::Point(10.0),
+    )]);
+    let request = LayoutRequest::timeline(options).with_geometry(geometry);
+    let result = layout(&graph, &request).expect("single-axis collapsed container should fit lane");
+    let placed = result
+        .nodes
+        .iter()
+        .find(|n| n.node == container)
+        .expect("container placed");
+    assert_eq!(placed.size, CanvasSize::new(140.0, 44.0));
+}

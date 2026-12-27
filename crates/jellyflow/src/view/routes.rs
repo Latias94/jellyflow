@@ -17,7 +17,7 @@ use super::derived_routes::{RouteEndpoints, relative_port_offset};
 use super::{CachedEdgeRoute, CanvasView, EdgeRouteFingerprint, PortFallback};
 
 impl PortFallback {
-    fn resolve_endpoint(
+    pub(crate) fn resolve_endpoint(
         self,
         rect: CanvasRect,
         anchor: EdgeAnchor,

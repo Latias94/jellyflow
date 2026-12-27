@@ -505,3 +505,114 @@ fn authored_legs_keep_their_group_when_exiting() {
     let next = frame(&mut engine, &store);
     assert_eq!(next.exiting_edges[0].trunk_group, Some(trunk.group));
 }
+
+#[test]
+fn unmeasured_port_fallback_ratio_matches_connection_preview() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(
+        Node::new("a", CanvasPoint::new(0., 0.), ()).with_fixed_size(CanvasSize::new(100., 100.)),
+    );
+    let b = g.add_node(
+        Node::new("b", CanvasPoint::new(300., 0.), ()).with_fixed_size(CanvasSize::new(100., 100.)),
+    );
+    let out_port = g.add_port(
+        Port::new(a, "out", PortDirection::Out)
+            .with_side(HandlePosition::Right)
+            .with_fallback_ratio(0.25),
+    );
+    let in_port = g.add_port(
+        Port::new(b, "in", PortDirection::In)
+            .with_side(HandlePosition::Left)
+            .with_fallback_ratio(0.75),
+    );
+    let mut store = GraphStore::new(g);
+    let mut engine = CanvasEngine::default();
+    let _ = frame(&mut engine, &store);
+    let start = engine.view().port_anchor(&store, out_port).unwrap().point;
+    let end = engine.view().port_anchor(&store, in_port).unwrap().point;
+    assert_eq!(start, CanvasPoint::new(100., 25.));
+    assert_eq!(end, CanvasPoint::new(300., 75.));
+    let pointer = |p: CanvasPoint| {
+        PointerSample::new(
+            ViewPoint::new(p.x, p.y),
+            PointerButton::Left,
+            ModifiersState::default(),
+            SIZE,
+            1.,
+            1,
+        )
+    };
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(start)),
+        InputContext::default(),
+    );
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(end)),
+        InputContext::default(),
+    );
+    let presentation = engine.presentation(&store);
+    let preview = presentation
+        .connection_preview
+        .as_ref()
+        .expect("active connection preview");
+    let path = preview.path.as_ref().expect("preview path");
+    assert_eq!(path.commands.first(), Some(&PathCommand::MoveTo(start)));
+    let last_point = match path.commands.last() {
+        Some(PathCommand::CubicTo { to, .. } | PathCommand::LineTo(to)) => *to,
+        other => panic!("unexpected terminal preview command: {other:?}"),
+    };
+    assert_eq!(last_point, end);
+}
+
+#[test]
+fn mixed_authored_and_structural_root_trunk_stays_root_trunk() {
+    let mut g: Graph = Graph::new();
+    let root = g.add_node(card(0., 100.));
+    let child_a = g.add_node(card(220., 20.).with_branch_parent(root, 0));
+    let _child_b = g.add_node(card(220., 200.).with_branch_parent(root, 1));
+    let reference = g.add_edge(
+        Edge::with_anchors(
+            root,
+            EdgeAnchor::side(HandlePosition::Right),
+            child_a,
+            EdgeAnchor::side(HandlePosition::Left),
+            (),
+        )
+        .with_kind(EdgeKind::Reference)
+        .with_route(EdgeRoute::organic_trunk()),
+    );
+    let mut view = CanvasView::new();
+    view.set_structural_connectors(StructuralConnectorMode::derived(EdgeRoute::organic_trunk()));
+    view.sync_graph(&g);
+    let plan = view.build_edge_paint_plan(&g, SIZE, &Default::default());
+    assert_eq!(plan.shared_trunks.len(), 1);
+    let trunk = plan.shared_trunks[0];
+    assert_eq!(trunk.member_count, 3);
+    assert_eq!(trunk.kind, EdgeKind::Structural);
+    assert!(trunk.is_root_trunk());
+
+    // A non-structural trunk with no structural members remains non-root.
+    let mut non_structural: Graph = Graph::new();
+    let r = non_structural.add_node(card(0., 100.));
+    let t = non_structural.add_node(card(220., 20.));
+    non_structural.add_edge(
+        Edge::with_anchors(
+            r,
+            EdgeAnchor::side(HandlePosition::Right),
+            t,
+            EdgeAnchor::side(HandlePosition::Left),
+            (),
+        )
+        .with_kind(EdgeKind::Reference)
+        .with_route(EdgeRoute::organic_trunk()),
+    );
+    let _ = reference;
+    let mut plain_view = CanvasView::new();
+    plain_view.sync_graph(&non_structural);
+    let plain_plan = plain_view.build_edge_paint_plan(&non_structural, SIZE, &Default::default());
+    assert_eq!(plain_plan.shared_trunks.len(), 1);
+    assert_eq!(plain_plan.shared_trunks[0].kind, EdgeKind::Reference);
+    assert!(!plain_plan.shared_trunks[0].is_root_trunk());
+}

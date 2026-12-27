@@ -445,7 +445,7 @@ impl InternalNode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct PortFallback {
+pub(crate) struct PortFallback {
     side: HandlePosition,
     ratio: Option<f32>,
 }
@@ -458,7 +458,7 @@ impl PortFallback {
         }
     }
 
-    fn for_anchor<S: GraphSource + ?Sized>(
+    pub(crate) fn for_anchor<S: GraphSource + ?Sized>(
         source: &S,
         anchor: EdgeAnchor,
         side: HandlePosition,

@@ -169,6 +169,9 @@ impl Trunks {
             }
         }
         trunk.member_count += 1;
+        if item.kind == EdgeKind::Structural {
+            trunk.kind = EdgeKind::Structural;
+        }
         trunk.all_simplified &= item.simplified_lod;
         trunk.all_dimmed &= item.emphasis == NodeEmphasis::Dimmed;
         trunk.lod_opacity = trunk.lod_opacity.max(item.lod_opacity);

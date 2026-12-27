@@ -232,12 +232,7 @@ fn placed_rect<S: GraphSource + ?Sized>(
 ) -> Result<CanvasRect> {
     let node = facts(source, placement.node)?;
     let anchor_size = if result.collapsed_containers.contains_key(&node.id) {
-        let measured = geometry
-            .node_sizes
-            .get(&node.id)
-            .copied()
-            .filter(|size| size.is_positive_finite());
-        node.sizing.resolve(measured, fallback)
+        geometry.resolve_node_size(node.id, node.sizing, fallback)
     } else {
         placement.size
     };

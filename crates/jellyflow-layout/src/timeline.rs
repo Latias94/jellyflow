@@ -813,13 +813,9 @@ pub(crate) fn bind_containers<S: GraphSource + ?Sized>(
             {
                 rect.size
             } else {
-                node.sizing.resolve(
-                    request
-                        .geometry
-                        .node_sizes
-                        .get(&placed.node)
-                        .copied()
-                        .filter(|size| size.is_positive_finite()),
+                request.geometry.resolve_node_size(
+                    node.id,
+                    node.sizing,
                     request.geometry.default_node_size,
                 )
             }

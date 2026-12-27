@@ -18,7 +18,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 // Window-local visibility and measured port contacts have no role in a branch tree.
 pub(super) fn document_sizes(geometry: &LayoutGeometry) -> LayoutGeometry {
-    LayoutGeometry::default().with_node_sizes(geometry.node_sizes.clone())
+    geometry.sizes_only()
 }
 
 fn frame_geometry(geometry: &LayoutGeometry, policy: &MindmapPolicy) -> LayoutGeometry {
@@ -518,16 +518,12 @@ fn validate_extents<S: GraphSource + ?Sized>(
     let bounds = |id| -> Result<CanvasRect> {
         let n = facts(source, id)?;
         let pos = plan.preview_positions.get(&id).copied().unwrap_or(n.pos);
-        let measured = plan
-            .create_nodes
-            .iter()
-            .find(|p| p.spec.id == id)
-            .map(|p| p.spec.resolved_size())
-            .or_else(|| geometry.node_sizes.get(&id).copied());
-        let size = resized
-            .get(&id)
-            .unwrap_or(&n.sizing)
-            .resolve(measured, policy.default_card_size);
+        let sizing = resized.get(&id).copied().unwrap_or(n.sizing);
+        let size = if let Some(created) = plan.create_nodes.iter().find(|p| p.spec.id == id) {
+            sizing.resolve(Some(created.spec.resolved_size()), policy.default_card_size)
+        } else {
+            geometry.resolve_node_size(id, sizing, policy.default_card_size)
+        };
         node_bounds_checked(pos, size, n.origin).ok_or(StoreError::InvalidGeometry.into())
     };
     if let Some(container) = destination {

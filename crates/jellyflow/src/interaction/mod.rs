@@ -24,7 +24,7 @@ use crate::input::{CanvasEffects, PointerSample};
 use crate::model::{EdgeEndpoint, EdgeKind, EdgeRoute, HandlePosition, NodeSizing, PortDirection};
 use crate::policy::{ConnectionDecision, ConnectionEndpoint};
 use crate::profile::{CanvasProfile, ConnectTriggerMode};
-use crate::routing::{EdgeEndpointPosition, bezier_edge_path, resolve_anchor_position};
+use crate::routing::{EdgeEndpointPosition, bezier_edge_path};
 use crate::scene::{HitPlan, HitTarget};
 use crate::store::{ApplyOutcome, CommitError, EdgeFacts, GraphSource};
 use crate::view::{CanvasView, LiveGeometry, Selection, SelectionMode};
@@ -1345,18 +1345,12 @@ fn resolve_endpoint_position<S: GraphSource + ?Sized>(
     other_rect: CanvasRect,
 ) -> Option<EdgeEndpointPosition> {
     let rect = view.effective_node_rect(ep.node, presentation)?;
-    let port = ep.anchor.port_id();
-    let measured = port.and_then(|id| view.port_geometry_for_rect(id, ep.node, rect));
-    let side = port
-        .and_then(|id| source.port(id))
-        .map_or(HandlePosition::Right, |port| port.resolved_side());
-    resolve_anchor_position(
-        rect,
-        ep.anchor,
-        other_rect,
-        measured.map(|port| port.anchor),
-        side,
-    )
+    let measured = ep
+        .anchor
+        .port_id()
+        .and_then(|id| view.port_geometry_for_rect(id, ep.node, rect));
+    crate::view::PortFallback::for_anchor(source, ep.anchor, HandlePosition::Right)
+        .resolve_endpoint(rect, ep.anchor, other_rect, measured)
 }
 
 fn edge_effectively_visible(view: &CanvasView, edge: &EdgeFacts<'_>) -> bool {
