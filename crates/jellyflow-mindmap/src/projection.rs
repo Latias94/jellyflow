@@ -284,6 +284,15 @@ impl<'a> SpeculativeView<'a> {
             && self.base.view_container_rect_overrides().contains_key(&id)
     }
 
+    fn canonical_size(&self, node: &NodeFacts<'_>) -> CanvasSize {
+        let (width, height) = self
+            .base
+            .canonical_axis_measured_size(node.id)
+            .unwrap_or_default();
+        node.sizing
+            .resolve_axes([width, height], self.base.default_node_size())
+    }
+
     pub fn header_size<S: GraphSource + ?Sized>(
         &self,
         source: &S,
@@ -297,9 +306,7 @@ impl<'a> SpeculativeView<'a> {
                 return Some(size);
             }
             let node = source.node(id)?;
-            let expanded = node
-                .sizing
-                .resolve(self.base.node_size(id), self.base.default_node_size());
+            let expanded = self.canonical_size(&node);
             let base_header = || {
                 if self.base.is_container_collapsed(id) {
                     self.base.node_rect(source, id).map(|rect| rect.size)
@@ -371,8 +378,7 @@ impl<'a> SpeculativeView<'a> {
                     .unwrap_or(node.pos)
             };
             let size = if node.is_container && self.clears_container_rect_override(id) {
-                node.sizing
-                    .resolve(self.base.node_size(id), self.base.default_node_size())
+                self.canonical_size(&node)
             } else {
                 self.base.expanded_node_rect(id)?.size
             };

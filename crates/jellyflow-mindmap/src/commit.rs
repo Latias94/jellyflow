@@ -27,6 +27,16 @@ pub fn apply_mindmap_plan_to_engine<T: MindmapCommitTarget + ?Sized>(
     plan: &MindmapPlan,
     animate: bool,
 ) -> MindmapCommitReport {
+    apply_mindmap_plan_to_engine_with(engine, target, plan, animate, apply_mindmap_plan_to)
+}
+
+pub(crate) fn apply_mindmap_plan_to_engine_with<T: GraphSource + ?Sized>(
+    engine: &mut CanvasEngine,
+    target: &mut T,
+    plan: &MindmapPlan,
+    animate: bool,
+    commit: impl FnOnce(&mut T, &MindmapPlan) -> ApplyOutcome,
+) -> MindmapCommitReport {
     let before = (animate && !engine.is_motion_disabled())
         .then(|| engine.capture_layout_rect_snapshot(target));
     let anchor = plan.anchor_node.and_then(|id| {
@@ -57,7 +67,7 @@ pub fn apply_mindmap_plan_to_engine<T: MindmapCommitTarget + ?Sized>(
         plan.validate_for(target)
             .map_or_else(ApplyOutcome::Rejected, |()| ApplyOutcome::Noop)
     } else {
-        apply_mindmap_plan_to(target, plan)
+        commit(target, plan)
     };
     let mut effects = CanvasEffects::default();
     effects.apply_outcomes.push(outcome.clone());

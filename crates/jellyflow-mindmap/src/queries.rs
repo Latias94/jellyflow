@@ -12,9 +12,8 @@ use jellyflow::{
     NodeId, StoreError, node_bounds_checked,
 };
 use jellyflow_layout::{
-    BilateralBalancePolicy, LayoutAlgorithm, LayoutGeometry, LayoutNodePosition, LayoutRequest,
-    LayoutResult, LayoutScope, LayoutScratch, RadialOptions, TreeForestPolicy, TreeMode,
-    TreeOptions, layout_with_scratch,
+    BilateralBalancePolicy, LayoutGeometry, LayoutNodePosition, LayoutRequest, LayoutResult,
+    LayoutScope, LayoutScratch, layout_with_scratch,
 };
 use rustc_hash::FxHashSet;
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,7 +27,7 @@ pub(crate) fn solve<S: GraphSource + ?Sized>(
     balance: BilateralBalancePolicy,
     scratch: &mut LayoutScratch,
 ) -> Result<LayoutResult, MindmapError> {
-    let mut request = LayoutRequest::new(layout_algorithm(policy, balance))
+    let mut request = LayoutRequest::new(policy.layout_algorithm(balance))
         .with_scope(LayoutScope::Branches(roots.to_vec()))
         // Reuse the measurement table for placement checks and any retry.
         .with_geometry(std::mem::take(geometry).with_default_node_size(policy.default_card_size))
@@ -44,35 +43,6 @@ pub(crate) fn solve<S: GraphSource + ?Sized>(
     Ok(result?)
 }
 
-fn layout_algorithm(policy: &MindmapPolicy, balance: BilateralBalancePolicy) -> LayoutAlgorithm {
-    let mode = match policy.layout {
-        MindmapLayout::Bilateral => TreeMode::Bilateral,
-        MindmapLayout::Right => TreeMode::Right,
-        MindmapLayout::Left => TreeMode::Left,
-        MindmapLayout::TopDown => TreeMode::TopDown,
-        MindmapLayout::BottomUp => TreeMode::BottomUp,
-        MindmapLayout::IndentOutline => TreeMode::IndentOutline,
-        MindmapLayout::Radial(options) => {
-            let mut radial = RadialOptions::default()
-                .with_direction(options.direction)
-                .with_source(options.source);
-            radial.node_gap = policy.spacing.nodesep;
-            radial.rank_gap = policy.spacing.ranksep;
-            radial.component_gap = policy.spacing.edgesep;
-            radial.margin = options.margin;
-            radial.include_containers = options.include_containers;
-            return LayoutAlgorithm::Radial(radial);
-        }
-    };
-    LayoutAlgorithm::Tree(
-        TreeOptions::new(mode)
-            .with_forest_policy(TreeForestPolicy::PreserveRootPositions)
-            .with_gaps(policy.spacing.nodesep, policy.spacing.ranksep)
-            .with_root_rank_gap(policy.root_rank_gap)
-            .with_balance_policy(balance),
-    )
-}
-
 /// Preview only the destination component. The pointer continues to probe resting geometry.
 pub fn plan_ghost_slot<S: GraphSource + ?Sized>(
     source: &S,
@@ -80,6 +50,20 @@ pub fn plan_ghost_slot<S: GraphSource + ?Sized>(
     policy: &MindmapPolicy,
     preview: &DropPreview,
     drag_roots: &[NodeId],
+    scratch: &mut LayoutScratch,
+) -> Option<FxHashMap<NodeId, CanvasPoint>> {
+    plan_ghost_slot_with_spec(source, view, policy, preview, drag_roots, None, scratch)
+}
+
+/// Preview an external card with its planned size and attachment. Internal drags
+/// always use the document records for the supplied roots.
+pub fn plan_ghost_slot_with_spec<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    policy: &MindmapPolicy,
+    preview: &DropPreview,
+    drag_roots: &[NodeId],
+    external_spec: Option<&PendingNodeSpec>,
     scratch: &mut LayoutScratch,
 ) -> Option<FxHashMap<NodeId, CanvasPoint>> {
     let target = match preview.intent {
@@ -110,13 +94,13 @@ pub fn plan_ghost_slot<S: GraphSource + ?Sized>(
             .rev()
             .map(NodeId::from_u128)
             .find(|&id| source.node(id).is_none())?;
+        let mut spec = external_spec
+            .cloned()
+            .unwrap_or_else(|| PendingNodeSpec::new(id, policy.default_card_size));
+        spec.id = id;
         let mut staged = Draft::new(source);
-        staged
-            .add(
-                &PendingNodeSpec::new(id, policy.default_card_size),
-                source.node(target)?.pos,
-            )
-            .ok()?;
+        staged.add(&spec, source.node(target)?.pos).ok()?;
+        geometry.node_sizes.insert(id, spec.resolved_size());
         moving.push(id);
         geometry.visible_nodes.as_mut()?.insert(id);
         Some(staged)
@@ -645,7 +629,12 @@ fn visible_geometry<S: GraphSource + ?Sized>(
     for id in descendants(source, roots) {
         if view.is_node_effectively_visible(id) {
             visible.insert(id);
-            if let Some(size) = view.base.node_size(id) {
+            if let Some((width, height)) = view.base.canonical_axis_measured_size(id)
+                && let Some(node) = source.node(id)
+            {
+                let size = node
+                    .sizing
+                    .resolve_axes([width, height], view.base.default_node_size());
                 geometry.node_sizes.insert(id, size);
             }
         } else if let Some(proxy) = view.visible_endpoint_or_proxy(id).filter(|&p| p != id) {

@@ -37,7 +37,7 @@ fn apply_size_hints(geometry: &mut LayoutGeometry, plan: &MindmapPlan) {
     for pending in &plan.create_nodes {
         geometry
             .node_sizes
-            .insert(pending.spec.id, pending.spec.size_hint);
+            .insert(pending.spec.id, pending.spec.resolved_size());
     }
 }
 
@@ -522,7 +522,7 @@ fn validate_extents<S: GraphSource + ?Sized>(
             .create_nodes
             .iter()
             .find(|p| p.spec.id == id)
-            .map(|p| p.spec.size_hint)
+            .map(|p| p.spec.resolved_size())
             .or_else(|| geometry.node_sizes.get(&id).copied());
         let size = resized
             .get(&id)

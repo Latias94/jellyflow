@@ -42,7 +42,7 @@ pub(crate) fn plan_with_factory<S: GraphSource + ?Sized, T>(
     let (mut draft, mut plan) = prepare(source, policy, geometry, scratch, command)?;
     let nodes = plan.create_nodes.iter().map(|p| make(&p.spec)).collect();
     placement::finish(&mut draft, policy, geometry, scratch, command, &mut plan)?;
-    finish_plan(source, command, policy, geometry, &mut plan)?;
+    finish_plan(source, command, policy, geometry, &mut plan, None)?;
     Ok((plan, nodes))
 }
 
@@ -52,8 +52,8 @@ pub(crate) fn plan_pending_drop<S: GraphSource + ?Sized>(
     geometry: &LayoutGeometry,
     scratch: &mut LayoutScratch,
     mut request: jellyflow::DropRequest,
-    mut spec: PendingNodeSpec,
-    pos: CanvasPoint,
+    (mut spec, pos): (PendingNodeSpec, CanvasPoint),
+    preserved_pos: Option<CanvasPoint>,
 ) -> Result<MindmapPlan> {
     let stamp = jellyflow::DocumentStamp::of(source);
     let mut staged = Draft::new(source);
@@ -74,7 +74,7 @@ pub(crate) fn plan_pending_drop<S: GraphSource + ?Sized>(
     plan.create_nodes
         .push(crate::PendingNodePlacement::from_facts(spec, &n));
     placement::finish(&mut draft, policy, geometry, scratch, &command, &mut plan)?;
-    finish_plan(source, &command, policy, geometry, &mut plan)?;
+    finish_plan(source, &command, policy, geometry, &mut plan, preserved_pos)?;
     Ok(plan)
 }
 
@@ -84,9 +84,10 @@ fn finish_plan<S: GraphSource + ?Sized>(
     policy: &MindmapPolicy,
     geometry: &LayoutGeometry,
     plan: &mut MindmapPlan,
+    preserved_pos: Option<CanvasPoint>,
 ) -> Result<()> {
     if uses_projected_geometry(geometry) {
-        drop::split_projected_changes(source, geometry, policy, command, plan)?;
+        drop::split_projected_changes(source, geometry, policy, command, plan, preserved_pos)?;
     }
     // Retain only non-document baselines needed for subsequent impact queries.
     for (&id, &after) in &plan.preview_positions {

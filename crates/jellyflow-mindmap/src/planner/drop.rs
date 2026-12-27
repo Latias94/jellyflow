@@ -95,6 +95,7 @@ pub(super) fn split_projected_changes<S: GraphSource + ?Sized>(
     policy: &crate::MindmapPolicy,
     command: &super::Command,
     plan: &mut MindmapPlan,
+    preserved_pos: Option<CanvasPoint>,
 ) -> Result<()> {
     let blank = matches!(command, super::Command::Drop(r) if r.external_payload_id.is_none() && matches!(r.preview.intent, DropIntent::Canvas { .. }));
     let mut sizes = FxHashMap::default();
@@ -141,11 +142,12 @@ pub(super) fn split_projected_changes<S: GraphSource + ?Sized>(
         for pending in &mut plan.create_nodes {
             let id = pending.spec.id;
             plan.projected_positions.insert(id, pending.pos);
-            pending.pos = finite(frame.pos + (pending.pos - resting))?;
+            pending.pos = match preserved_pos {
+                Some(anchor) => anchor,
+                None => finite(frame.pos + (pending.pos - resting))?,
+            };
             let spec = &pending.spec;
-            let card = spec
-                .sizing
-                .resolve(Some(spec.size_hint), policy.default_card_size);
+            let card = spec.resolved_size();
             let extent = match spec.extent {
                 jellyflow::NodeExtent::Unbounded => None,
                 jellyflow::NodeExtent::Rect(bounds) => Some(bounds),
@@ -157,12 +159,14 @@ pub(super) fn split_projected_changes<S: GraphSource + ?Sized>(
                     );
                     let bounds = jellyflow::node_bounds_checked(frame.pos, size, frame.origin)
                         .ok_or(StoreError::InvalidGeometry)?;
-                    pending.pos = crate::execute::clamped_drop_position(
-                        bounds,
-                        card,
-                        spec.origin,
-                        Some(pending.pos),
-                    );
+                    if preserved_pos.is_none() {
+                        pending.pos = crate::execute::clamped_drop_position(
+                            bounds,
+                            card,
+                            spec.origin,
+                            Some(pending.pos),
+                        );
+                    }
                     Some(bounds)
                 }
             };

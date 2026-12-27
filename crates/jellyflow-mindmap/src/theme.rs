@@ -2,8 +2,8 @@
 use crate::{MindmapLayout, MindmapRadialOptions};
 use jellyflow::{
     BranchAttachment, BranchConnectorStyle, BranchLayoutMode, CanvasEngine, CanvasProfile,
-    DocumentKey, EdgeRoute, FloatingStrategy, GraphSource, NodeFacts, NodeId,
-    StructuralConnectorMode,
+    CanvasView, DocumentKey, EdgeRoute, FloatingStrategy, GraphSource, NodeFacts, NodeId,
+    StrokeCap, StructuralConnectorMode, SummaryBracketShape, ViewPoint, ViewRect,
 };
 use jellyflow::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -158,6 +158,8 @@ pub struct MindmapSkeleton {
     pub levels: Vec<LevelNodeStyle>,
     pub reference_route: EdgeRoute,
     pub reference_dashed: bool,
+    #[serde(default)]
+    pub summary_bracket_shape: SummaryBracketShape,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +219,17 @@ pub struct ResolvedNodeTheme {
     pub underline_width_px: Option<f32>,
 }
 
+/// Screen-space stroke for an underlined node without a structural underline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct ResolvedUnderline {
+    pub start: ViewPoint,
+    pub end: ViewPoint,
+    pub width_px: f32,
+    pub color: ThemeColor,
+    pub cap: StrokeCap,
+}
+
 impl ResolvedNodeTheme {
     /// Returns the underline stroke width the node renderer should paint when
     /// no derived structural connector already supplies its underline (for
@@ -239,14 +252,63 @@ pub struct ResolvedSummaryTheme {
     pub node: ResolvedNodeTheme,
 }
 
-/// First-level palette positions for one loading of one document.
+#[derive(Default, Clone, Copy, Debug)]
+struct BranchOverrides {
+    layout: Option<BranchLayoutMode>,
+    attachment: Option<BranchAttachment>,
+}
+
+/// First-level palette positions and inherited styles for one document loading.
 #[derive(Default, Clone, Debug)]
 pub struct BranchPaletteCache {
     key: Option<(DocumentKey, u64)>,
     indices: FxHashMap<NodeId, usize>,
+    overrides_key: Option<(DocumentKey, (u64, u64))>,
+    overrides: FxHashMap<NodeId, BranchOverrides>,
+    path: Vec<(NodeId, BranchOverrides)>,
 }
 
 impl BranchPaletteCache {
+    // An attachment edit can change geometry without changing topology. Cache
+    // only authored overrides so themes and active layouts can share this lookup.
+    fn inherited<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        mut parent: Option<NodeId>,
+        mut depth: u16,
+    ) -> Option<BranchOverrides> {
+        let key = (source.document_key(), source.revisions()?.spatial_key());
+        if self.overrides_key != Some(key) {
+            self.overrides.clear();
+            self.overrides_key = Some(key);
+        }
+        let mut inherited = BranchOverrides::default();
+        self.path.clear();
+        while let Some(id) = parent {
+            // A missing parent, cycle or saturated depth needs the guarded source walk.
+            depth = depth.checked_sub(1)?;
+            if let Some(&cached) = self.overrides.get(&id) {
+                inherited = cached;
+                break;
+            }
+            let node = source.node(id)?;
+            self.path.push((
+                id,
+                BranchOverrides {
+                    layout: crate::policy::tree_override(node.branch_layout),
+                    attachment: node.branch_connector.and_then(|style| style.attachment),
+                },
+            ));
+            parent = node.hierarchy_parent();
+        }
+        for (id, local) in self.path.drain(..).rev() {
+            inherited.layout = local.layout.or(inherited.layout);
+            inherited.attachment = local.attachment.or(inherited.attachment);
+            self.overrides.insert(id, inherited);
+        }
+        Some(inherited)
+    }
+
     /// Unversioned projections bypass the cache without displacing the committed document.
     pub fn index<S: GraphSource + ?Sized>(&mut self, source: &S, branch: NodeId) -> Option<usize> {
         let Some(revisions) = source.revisions() else {
@@ -409,6 +471,48 @@ impl ResolvedEdgeTheme {
     }
 }
 impl MindmapTheme {
+    /// Apply the skeleton's routing, drop orientation and summary shape together.
+    pub fn apply_to_profile(&self, profile: &mut CanvasProfile) {
+        profile.scene.structural_connectors = self.structural_connector_mode();
+        profile.drop.orientation = self.layout().branch_layout_mode();
+        profile.scene.summary_bracket_shape = self.skeleton.summary_bracket_shape;
+    }
+
+    /// Resolve a fallback stroke in screen coordinates, avoiding double painting.
+    #[must_use]
+    pub fn resolve_fallback_underline(
+        &self,
+        node_theme: &ResolvedNodeTheme,
+        has_structural_underline: bool,
+        screen_rect: ViewRect,
+        zoom: f32,
+        attachment_override: Option<BranchAttachment>,
+    ) -> Option<ResolvedUnderline> {
+        if !zoom.is_finite() || zoom <= 0.0 || !screen_rect.is_positive_finite() {
+            return None;
+        }
+        let base_width = node_theme.fallback_underline_width_px(has_structural_underline)?;
+        let width_px = (base_width * zoom.sqrt()).clamp(1.0, jellyflow::MAX_STROKE_WIDTH_PX);
+        let y = match attachment_override.unwrap_or(self.skeleton.branch.attachment) {
+            BranchAttachment::BottomUnderline {
+                inset_px,
+                baseline_ratio,
+                ..
+            } => (screen_rect.top()
+                + screen_rect.size.height * baseline_ratio.unwrap_or(1.0).clamp(0.0, 1.0)
+                - inset_px.max(0.0) * zoom)
+                .clamp(screen_rect.top(), screen_rect.bottom()),
+            _ => screen_rect.bottom(),
+        };
+        Some(ResolvedUnderline {
+            start: ViewPoint::new(screen_rect.left(), y),
+            end: ViewPoint::new(screen_rect.right(), y),
+            width_px,
+            color: node_theme.accent,
+            cap: StrokeCap::Round,
+        })
+    }
+
     pub fn to_canvas_palette(&self) -> jellyflow::CanvasPalette {
         let p = &self.palette;
         let base = if p.surface.dark {
@@ -463,8 +567,11 @@ impl MindmapTheme {
         let base = EdgeStyle::new().with_width(base_width);
         let (depth, root) = match target {
             ExitingEdge { .. } | ExitingTrunk { .. } => return EdgeStyle::new(),
-            SharedTrunk { .. } => {
-                return EdgeStyle::new().with_color(p.neutral_trunk);
+            SharedTrunk { item, .. } => {
+                if item.is_root_trunk() {
+                    return EdgeStyle::new().with_color(p.neutral_trunk);
+                }
+                return EdgeStyle::new();
             }
             SummaryBracket { item } => {
                 let b =
@@ -517,6 +624,41 @@ impl MindmapTheme {
         (style, branch)
     }
 
+    /// Resolve a topic from a synchronized pane. Unversioned, stale or incomplete
+    /// views use the same guarded document walk as [Self::resolve_node_style_in_layout].
+    pub fn resolve_node_style_from_view<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        view: &CanvasView,
+        cache: &mut BranchPaletteCache,
+        id: NodeId,
+        active_layout: Option<BranchLayoutMode>,
+    ) -> (ResolvedNodeTheme, Option<NodeId>) {
+        if view.is_spatially_synced_with(source)
+            && let Some((depth, root_branch)) = view.branch_metadata(id)
+            && let Some(node) = source.node(id)
+            && let Some(inherited) = cache.inherited(source, node.hierarchy_parent(), depth)
+        {
+            let index = root_branch.and_then(|branch| cache.index(source, branch));
+            let (style, _) = self.resolve_topic(
+                depth,
+                index,
+                node.branch_summary.is_some(),
+                node.container.is_some(),
+                BranchOverrides {
+                    layout: inherited.layout,
+                    attachment: node
+                        .branch_connector
+                        .and_then(|style| style.attachment)
+                        .or(inherited.attachment),
+                },
+                active_layout,
+            );
+            return (style, root_branch);
+        }
+        self.resolve_node_style_in_layout(source, cache, id, active_layout)
+    }
+
     fn resolve_node_style_with_context<S: GraphSource + ?Sized>(
         &self,
         source: &S,
@@ -545,6 +687,29 @@ impl MindmapTheme {
             }
         }
         let index = root_branch.and_then(|branch| cache.index(source, branch));
+        let (style, stroke) = self.resolve_topic(
+            depth,
+            index,
+            summary,
+            member,
+            BranchOverrides {
+                layout: parent_layout,
+                attachment,
+            },
+            active_layout,
+        );
+        (style, root_branch, stroke)
+    }
+
+    fn resolve_topic(
+        &self,
+        depth: u16,
+        index: Option<usize>,
+        summary: bool,
+        member: bool,
+        overrides: BranchOverrides,
+        active_layout: Option<BranchLayoutMode>,
+    ) -> (ResolvedNodeTheme, Option<f32>) {
         let (mut style, summary_stroke) = if summary {
             let style = self.resolve_summary_style(depth, index);
             (style.node, Some(style.stroke_width_px))
@@ -556,7 +721,7 @@ impl MindmapTheme {
         let layout = if global.is_radial() {
             BranchLayoutMode::Radial
         } else {
-            parent_layout.unwrap_or(global)
+            overrides.layout.unwrap_or(global)
         };
         let supports_underline = layout.supports_underline();
         if !supports_underline && style.shape == NodeShape::Underline {
@@ -565,7 +730,8 @@ impl MindmapTheme {
             style.underline_width_px = None;
         } else if !summary
             && depth > 0
-            && attachment
+            && overrides
+                .attachment
                 .unwrap_or(self.skeleton.branch.attachment)
                 .applies_underline_at(usize::from(depth), supports_underline)
         {
@@ -580,11 +746,7 @@ impl MindmapTheme {
             style.border_width_px = 0.;
             style.radius_px = 0.;
         }
-        (
-            style,
-            root_branch,
-            summary_stroke.filter(|_| style.underlined),
-        )
+        (style, summary_stroke.filter(|_| style.underlined))
     }
 
     /// Cycle from the inherited route to its alternative, the other explicit
@@ -799,10 +961,7 @@ impl MindmapTheme {
         Self::study_cards_light()
     }
     pub fn study_cards_light() -> Self {
-        Self::compose(
-            MindmapSkeleton::structured_fork(),
-            ColorPalette::nordic_light(),
-        )
+        Self::compose(MindmapSkeleton::study_cards(), ColorPalette::nordic_light())
     }
     pub fn org_chart_clean() -> Self {
         Self::org_chart_light()
@@ -843,6 +1002,7 @@ impl MindmapSkeleton {
             levels,
             reference_route: EdgeRoute::bezier(),
             reference_dashed: true,
+            summary_bracket_shape: SummaryBracketShape::CurlyBrace,
         }
     }
     #[must_use]
@@ -879,7 +1039,10 @@ impl MindmapSkeleton {
         )
     }
     pub fn structured_fork() -> Self {
-        Self::new(
+        Self::study_cards()
+    }
+    pub fn study_cards() -> Self {
+        let mut skeleton = Self::new(
             "Structured Fork",
             MindmapLayout::Bilateral,
             BranchStrokeStyle::new(EdgeRoute::fork_spine(), BranchAttachment::SideCenter)
@@ -892,11 +1055,13 @@ impl MindmapSkeleton {
                     .with_tint(20),
                 LevelNodeStyle::new(NodeShape::Card, 15., 450),
             ],
-        )
+        );
+        skeleton.summary_bracket_shape = SummaryBracketShape::SquareBracket;
+        skeleton
     }
     pub fn org_chart() -> Self {
         let shape = NodeShape::RoundedRect { radius_px: 8. };
-        Self::new(
+        let mut skeleton = Self::new(
             "Org Chart",
             MindmapLayout::TopDown,
             BranchStrokeStyle::new(EdgeRoute::fork_spine(), BranchAttachment::SideCenter)
@@ -907,7 +1072,12 @@ impl MindmapSkeleton {
                 LevelNodeStyle::new(shape, 17., 600).with_padding(18., 10.),
                 LevelNodeStyle::new(shape, 15., 500),
             ],
-        )
+        );
+        skeleton.summary_bracket_shape = SummaryBracketShape::StraightBar;
+        skeleton
+    }
+    pub fn radial_orbit() -> Self {
+        Self::radial_bloom()
     }
     pub fn radial_bloom() -> Self {
         Self::new(

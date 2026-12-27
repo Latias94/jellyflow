@@ -54,6 +54,19 @@ impl PendingNodeSpec {
             branch_summary: None,
         }
     }
+    pub(crate) fn resolved_size(&self) -> CanvasSize {
+        self.sizing.resolve(None, self.size_hint)
+    }
+
+    /// Persist the planning estimate for unmeasured axes unless already specified.
+    #[must_use]
+    pub const fn with_fallback_from_hint(mut self) -> Self {
+        if self.sizing.fallback.is_none() && self.sizing.explicit_size().is_none() {
+            self.sizing = self.sizing.with_fallback(self.size_hint);
+        }
+        self
+    }
+
     #[must_use]
     pub fn with_branch_connector(
         mut self,
@@ -105,7 +118,13 @@ impl PendingNodePlacement {
         self.normalize(jellyflow::Node::new("mindmap", self.pos, data))
     }
 
-    pub(crate) fn normalize<N>(&self, mut node: jellyflow::Node<N>) -> jellyflow::Node<N> {
+    /// Apply the planned identity, geometry and topology to a host-created node.
+    #[must_use]
+    pub fn apply_to_node<N>(&self, node: jellyflow::Node<N>) -> jellyflow::Node<N> {
+        self.normalize(node)
+    }
+
+    fn normalize<N>(&self, mut node: jellyflow::Node<N>) -> jellyflow::Node<N> {
         node.id = self.spec.id;
         node.hidden = false;
         node.collapsed = self.spec.collapsed;

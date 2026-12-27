@@ -1,6 +1,7 @@
 use jellyflow::{BranchLayoutMode, CanvasSize};
 use jellyflow_layout::{
-    ContainerFitOptions, LayoutBudget, LayoutDirection, LayoutSpacing, RadialOptions, TreeSource,
+    BilateralBalancePolicy, ContainerFitOptions, LayoutAlgorithm, LayoutBudget, LayoutDirection,
+    LayoutSpacing, RadialOptions, TreeForestPolicy, TreeMode, TreeOptions, TreeSource,
 };
 use serde::{Deserialize, Serialize};
 
@@ -157,6 +158,17 @@ impl MindmapDensity {
     }
 }
 
+/// Initial anchor for an external card dropped into a container.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ContainerDropPlacement {
+    #[default]
+    ClampToRelease,
+    /// Keep a finite host-provided anchor before fitting the container.
+    PreserveProvidedPosition,
+}
+
 /// Stateless editor defaults. Authored choices belong to the graph's nodes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -170,6 +182,8 @@ pub struct MindmapPolicy {
     pub root_rank_gap: Option<f32>,
     pub default_card_size: CanvasSize,
     pub blank_drag: BlankDragBehavior,
+    #[serde(default)]
+    pub container_drop_placement: ContainerDropPlacement,
     pub container_fit: Option<ContainerFitOptions>,
     pub compute_edge_routes: bool,
     pub balance_on_first_attach: bool,
@@ -177,6 +191,37 @@ pub struct MindmapPolicy {
     pub budget: LayoutBudget,
 }
 impl MindmapPolicy {
+    /// Build the same tree or radial solve used for edits and fold compaction.
+    #[must_use]
+    pub fn layout_algorithm(&self, balance: BilateralBalancePolicy) -> LayoutAlgorithm {
+        let mode = match self.layout {
+            MindmapLayout::Bilateral => TreeMode::Bilateral,
+            MindmapLayout::Right => TreeMode::Right,
+            MindmapLayout::Left => TreeMode::Left,
+            MindmapLayout::TopDown => TreeMode::TopDown,
+            MindmapLayout::BottomUp => TreeMode::BottomUp,
+            MindmapLayout::IndentOutline => TreeMode::IndentOutline,
+            MindmapLayout::Radial(options) => {
+                let mut radial = RadialOptions::default()
+                    .with_direction(options.direction)
+                    .with_source(options.source);
+                radial.node_gap = self.spacing.nodesep;
+                radial.rank_gap = self.spacing.ranksep;
+                radial.component_gap = self.spacing.edgesep;
+                radial.margin = options.margin;
+                radial.include_containers = options.include_containers;
+                return LayoutAlgorithm::Radial(radial);
+            }
+        };
+        LayoutAlgorithm::Tree(
+            TreeOptions::new(mode)
+                .with_forest_policy(TreeForestPolicy::PreserveRootPositions)
+                .with_gaps(self.spacing.nodesep, self.spacing.ranksep)
+                .with_root_rank_gap(self.root_rank_gap)
+                .with_balance_policy(balance),
+        )
+    }
+
     /// Synchronizes a [`jellyflow::CanvasProfile`]'s branch drop orientation with this policy.
     pub fn sync_profile(&self, profile: &mut jellyflow::CanvasProfile) {
         profile.drop.orientation = self.layout.branch_layout_mode();
@@ -196,6 +241,7 @@ impl Default for MindmapPolicy {
             root_rank_gap: None,
             default_card_size: CanvasSize::new(256., 120.),
             blank_drag: BlankDragBehavior::KeepParentWithOffset,
+            container_drop_placement: ContainerDropPlacement::default(),
             container_fit: None,
             compute_edge_routes: false,
             balance_on_first_attach: true,
@@ -204,6 +250,15 @@ impl Default for MindmapPolicy {
     }
 }
 impl MindmapPolicy {
+    #[must_use]
+    pub const fn with_container_drop_placement(
+        mut self,
+        placement: ContainerDropPlacement,
+    ) -> Self {
+        self.container_drop_placement = placement;
+        self
+    }
+
     #[must_use]
     pub const fn with_density(mut self, density: MindmapDensity) -> Self {
         self.spacing = density.spacing();

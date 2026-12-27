@@ -1,5 +1,6 @@
 use crate::{
-    MindmapCommand, MindmapError, MindmapPlan, MindmapPolicy, PendingNodeSpec, plan_mindmap_command,
+    ContainerDropPlacement, MindmapCommand, MindmapCommitReport, MindmapError, MindmapPlan,
+    MindmapPolicy, PendingNodeSpec, plan_mindmap_command,
 };
 use jellyflow::{
     ApplyOutcome, CanvasPoint, CanvasView, CommitError, DropCommitOutcome, DropIntent, DropRequest,
@@ -42,6 +43,36 @@ where
     Ok((plan, outcome))
 }
 
+/// Plan once with the host's node factory, then commit and synchronize one local receipt.
+/// Planning errors return early. The report includes pane and transaction rejections.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_mindmap_command_to_engine<N: Clone, E: Clone + Default, P: Clone, FNode>(
+    engine: &mut jellyflow::CanvasEngine,
+    store: &mut GraphStore<N, E, P>,
+    policy: &MindmapPolicy,
+    geometry: &LayoutGeometry,
+    scratch: &mut LayoutScratch,
+    command: &MindmapCommand,
+    make_node: FNode,
+    animate: bool,
+) -> Result<MindmapCommitReport, MindmapError>
+where
+    FNode: FnMut(&PendingNodeSpec) -> Node<N>,
+{
+    let (plan, nodes) =
+        crate::planner::plan_with_factory(store, policy, geometry, scratch, command, make_node)?;
+    Ok(crate::commit::apply_mindmap_plan_to_engine_with(
+        engine,
+        store,
+        &plan,
+        animate,
+        |store, plan| {
+            commit_nodes(store, plan, nodes)
+                .unwrap_or_else(|e| ApplyOutcome::Rejected(commit_error(e)))
+        },
+    ))
+}
+
 /// Controlled stores validate the stamped batch before writing, create all records with
 /// PendingNodePlacement::into_node, then apply its edits and return one atomic receipt.
 pub trait MindmapCommitTarget: GraphCommandTarget {
@@ -77,7 +108,7 @@ fn commit_nodes<N: Clone, E: Clone + Default, P: Clone>(
     plan.validate_for(store)?;
     store.try_transaction_receipt(|tx| -> Result<(), MindmapError> {
         for (p, node) in plan.create_nodes.iter().zip(nodes) {
-            tx.add_node_with_ports(p.normalize(node), [])?;
+            tx.add_node_with_ports(p.apply_to_node(node), [])?;
         }
         tx.apply_changes(&plan.changes)?;
         Ok(())
@@ -212,7 +243,7 @@ where
             spec.expand_container = node.expand_container;
             spec.branch_connector = node.branch_connector;
             spec.branch_summary.clone_from(&node.branch_summary);
-            (spec, node.pos)
+            (spec, Some(node.pos))
         });
         match plan_drop(store, policy, geometry, scratch, &request, pending) {
             Ok(Some(plan)) => {
@@ -267,13 +298,29 @@ pub fn try_plan_external_mindmap_drop<S: GraphSource + ?Sized>(
     scratch: &mut LayoutScratch,
     external: Option<PendingNodeSpec>,
 ) -> Result<Option<MindmapDropPlan>, MindmapError> {
+    try_plan_external_mindmap_drop_with_position(
+        source, view, request, policy, scratch, external, None,
+    )
+}
+
+/// Plan a controlled drop with the same document-space anchor a node factory
+/// would supply. The preserve-position policy uses this anchor when finite.
+pub fn try_plan_external_mindmap_drop_with_position<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    request: &DropRequest,
+    policy: &MindmapPolicy,
+    scratch: &mut LayoutScratch,
+    external: Option<PendingNodeSpec>,
+    provided_position: Option<CanvasPoint>,
+) -> Result<Option<MindmapDropPlan>, MindmapError> {
     if !accepts_drop(source, request)?
         || matches!(request.preview.intent, DropIntent::MergeInto { .. })
     {
         return Ok(None);
     }
     let geometry = LayoutGeometry::from_view(source, view);
-    let pending = external.map(|spec| (spec, request.drop_canvas_pos.unwrap_or_default()));
+    let pending = external.map(|spec| (spec, provided_position));
     plan_drop(source, policy, &geometry, scratch, request, pending)
 }
 
@@ -299,7 +346,7 @@ fn plan_drop<S: GraphSource + ?Sized>(
     geometry: &LayoutGeometry,
     scratch: &mut LayoutScratch,
     request: &DropRequest,
-    pending: Option<(PendingNodeSpec, CanvasPoint)>,
+    pending: Option<(PendingNodeSpec, Option<CanvasPoint>)>,
 ) -> Result<Option<MindmapDropPlan>, MindmapError> {
     if request.external_payload_id.is_none() {
         if matches!(request.preview.intent, DropIntent::Canvas { .. })
@@ -321,9 +368,11 @@ fn plan_drop<S: GraphSource + ?Sized>(
         )
         .map(Some);
     }
-    let Some((spec, mut pos)) = pending else {
+    let Some((spec, provided)) = pending else {
         return Ok(None);
     };
+    let mut pos = provided.or(request.drop_canvas_pos).unwrap_or_default();
+    let mut preserved_pos = None;
     if let DropIntent::Canvas { pos: at } | DropIntent::DetachBranch { pos: at } =
         request.preview.intent
     {
@@ -332,40 +381,51 @@ fn plan_drop<S: GraphSource + ?Sized>(
     if let DropIntent::InsideContainer { container } = request.preview.intent
         && let Some(frame) = source.node(container)
     {
-        let size = frame.sizing.resolve(
-            geometry.node_sizes.get(&container).copied(),
-            policy.default_card_size,
-        );
-        let Some(rect) = (!geometry.is_container_collapsed(&frame))
-            .then_some(request.preview.target_rect)
-            .flatten()
-            .filter(|r| r.is_positive_finite())
-            .or_else(|| geometry.view_container_rects.get(&container).copied())
-            .or_else(|| {
-                node_bounds_checked(
-                    geometry.node_position(source, container)?,
-                    size,
-                    frame.origin,
-                )
-            })
-        else {
-            return Err(jellyflow::StoreError::InvalidGeometry.into());
-        };
-        let card = spec
-            .sizing
-            .resolve(Some(spec.size_hint), policy.default_card_size);
-        if !card.is_positive_finite() {
-            return Err(jellyflow::StoreError::InvalidGeometry.into());
-        }
-        let release = request
-            .drop_canvas_pos
-            .filter(|&pos| rect.contains_point(pos));
-        pos = clamped_drop_position(rect, card, spec.origin, release);
-        // Unlocked drafts use document coordinates. Locked frames stay in pane space through fitting.
-        if !geometry.is_coordinate_locked(container)
-            && let Some(&rest) = geometry.view_positions.get(&container)
+        if policy.container_drop_placement == ContainerDropPlacement::PreserveProvidedPosition
+            && let Some(anchor) = provided.filter(|point| point.is_finite())
         {
-            pos = frame.pos + (pos - rest);
+            pos = anchor;
+            if geometry.is_coordinate_locked(container) {
+                let resting = geometry
+                    .node_position(source, container)
+                    .ok_or(jellyflow::StoreError::InvalidGeometry)?;
+                pos = resting + (anchor - frame.pos);
+                preserved_pos = Some(anchor);
+            }
+        } else {
+            let size = frame.sizing.resolve(
+                geometry.node_sizes.get(&container).copied(),
+                policy.default_card_size,
+            );
+            let Some(rect) = (!geometry.is_container_collapsed(&frame))
+                .then_some(request.preview.target_rect)
+                .flatten()
+                .filter(|r| r.is_positive_finite())
+                .or_else(|| geometry.view_container_rects.get(&container).copied())
+                .or_else(|| {
+                    node_bounds_checked(
+                        geometry.node_position(source, container)?,
+                        size,
+                        frame.origin,
+                    )
+                })
+            else {
+                return Err(jellyflow::StoreError::InvalidGeometry.into());
+            };
+            let card = spec.resolved_size();
+            if !card.is_positive_finite() {
+                return Err(jellyflow::StoreError::InvalidGeometry.into());
+            }
+            let release = request
+                .drop_canvas_pos
+                .filter(|&pos| rect.contains_point(pos));
+            pos = clamped_drop_position(rect, card, spec.origin, release);
+            // Unlocked drafts use document coordinates. Locked frames stay in pane space through fitting.
+            if !geometry.is_coordinate_locked(container)
+                && let Some(&rest) = geometry.view_positions.get(&container)
+            {
+                pos = frame.pos + (pos - rest);
+            }
         }
     }
     crate::planner::plan_pending_drop(
@@ -374,8 +434,8 @@ fn plan_drop<S: GraphSource + ?Sized>(
         geometry,
         scratch,
         request.clone(),
-        spec,
-        pos,
+        (spec, pos),
+        preserved_pos,
     )
     .map(Some)
 }

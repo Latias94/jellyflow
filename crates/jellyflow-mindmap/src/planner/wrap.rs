@@ -55,9 +55,7 @@ impl<S: GraphSource + ?Sized> Editor<'_, '_, S> {
         }
         let bounds = bounds.ok_or(StoreError::InvalidGeometry)?;
         let center = bounds.center().ok_or(StoreError::InvalidGeometry)?;
-        let size = parent
-            .sizing
-            .resolve(Some(parent.size_hint), self.policy.default_card_size);
+        let size = parent.resolved_size();
         let (w, h) = (size.width, size.height);
         let gap = self.policy.rank_gap_for_parent(true);
         let origin = match axes.growth_handle {
@@ -114,7 +112,7 @@ pub(super) fn solve_at_selection<S: GraphSource + ?Sized>(
         return Err(StoreError::InvalidGeometry.into());
     }
     let mut sizes = document_sizes(geometry);
-    sizes.node_sizes.insert(parent.id, parent.size_hint);
+    sizes.node_sizes.insert(parent.id, parent.resolved_size());
     let mut place = |source: &Draft<'_, S>, roots: &[NodeId]| {
         solve(
             source,
