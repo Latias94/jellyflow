@@ -17,6 +17,9 @@ pub struct LayoutGeometry {
     origin: Option<(u64, u64)>,
     pub default_node_size: CanvasSize,
     pub node_sizes: BTreeMap<NodeId, CanvasSize>,
+    /// A size-only snapshot has no graph from which to resolve a released axis.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    partial_node_sizes: BTreeMap<NodeId, [Option<f32>; 2]>,
     /// Coordinate write policy captured independently of placement or visibility.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub all_coordinates_locked: bool,
@@ -30,6 +33,9 @@ pub struct LayoutGeometry {
     pub view_container_rects: FxHashMap<NodeId, CanvasRect>,
     /// Measured canvas sizes for labels that Shoal should reserve space for.
     pub edge_label_sizes: HashMap<EdgeId, CanvasSize>,
+    /// Measured label slots by edge, including the primary label at slot zero.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub edge_label_slot_sizes: BTreeMap<EdgeId, BTreeMap<usize, CanvasSize>>,
     /// Exact measured canvas contacts and outward sides.
     #[serde(with = "port_anchors_serde")]
     pub port_anchors: HashMap<PortId, EdgeEndpointPosition>,
@@ -97,11 +103,13 @@ impl Default for LayoutGeometry {
             origin: None,
             default_node_size: CanvasSize::new(220.0, 120.0),
             node_sizes: BTreeMap::new(),
+            partial_node_sizes: BTreeMap::new(),
             all_coordinates_locked: false,
             locked_coordinates: BTreeSet::new(),
             view_positions: FxHashMap::default(),
             view_container_rects: FxHashMap::default(),
             edge_label_sizes: HashMap::new(),
+            edge_label_slot_sizes: BTreeMap::new(),
             port_anchors: HashMap::new(),
             port_ratios: HashMap::new(),
             visible_nodes: None,
@@ -135,28 +143,48 @@ impl LayoutGeometry {
     }
 
     /// Capture canonical sizes for document edits without importing view-local visibility.
+    /// Partial measurements are resolved against the document when reading the snapshot.
+    /// Use [Self::node_rect] to include these measurements when looking up a node.
     #[must_use]
     pub fn sizes_from_view(view: &CanvasView) -> Self {
-        let fallback = view.default_node_size();
-        let node_sizes = view
-            .draw_order()
-            .iter()
-            .filter_map(|&id| {
-                let (width, height) = view.canonical_axis_measured_size(id)?;
-                (width.is_some() || height.is_some()).then_some((
-                    id,
-                    CanvasSize::new(
-                        width.unwrap_or(fallback.width),
-                        height.unwrap_or(fallback.height),
-                    ),
-                ))
-            })
-            .collect();
-        Self {
-            default_node_size: fallback,
-            node_sizes,
-            ..Self::default()
+        let mut geometry = Self::default().with_default_node_size(view.default_node_size());
+        for &id in view.draw_order() {
+            match view.canonical_axis_measured_size(id) {
+                Some((Some(width), Some(height))) => {
+                    geometry
+                        .node_sizes
+                        .insert(id, CanvasSize::new(width, height));
+                }
+                Some((None, None)) | None => {}
+                Some((width, height)) => {
+                    geometry.partial_node_sizes.insert(id, [width, height]);
+                }
+            }
         }
+        geometry
+    }
+
+    /// External measurements are atomic. Only a canonical view can supply a single axis.
+    pub(crate) fn measured_axes(
+        &self,
+        id: NodeId,
+        measured: Option<CanvasSize>,
+    ) -> Option<[Option<f32>; 2]> {
+        if let Some(size) = measured {
+            return size
+                .is_positive_finite()
+                .then_some([Some(size.width), Some(size.height)]);
+        }
+        self.partial_node_sizes.get(&id).copied()
+    }
+
+    pub(crate) fn resolved_node_size(
+        &self,
+        node: &NodeFacts<'_>,
+        measured: Option<CanvasSize>,
+    ) -> CanvasSize {
+        let axes = self.measured_axes(node.id, measured).unwrap_or_default();
+        node.sizing.resolve_axes(axes, self.default_node_size)
     }
 
     /// Captures canonical measurements, measured port contacts, and effective fold and focus
@@ -205,6 +233,12 @@ impl LayoutGeometry {
         let mut visible = BTreeSet::new();
         source.for_each_node(&mut |node| {
             let id = node.id;
+            if let Some(axes) = geometry.partial_node_sizes.remove(&id) {
+                geometry.node_sizes.insert(
+                    id,
+                    node.sizing.resolve_axes(axes, geometry.default_node_size),
+                );
+            }
             if !geometry.all_coordinates_locked && view.locks_node_coordinates(id) {
                 geometry.locked_coordinates.insert(id);
             }
@@ -241,15 +275,32 @@ impl LayoutGeometry {
         if self.origin.is_none() {
             actual.origin = None;
         }
+        // Size-only snapshots retain raw axes. Compare them before the graph's fallback
+        // can make a newly measured axis look identical to the original estimate.
+        for &id in self.partial_node_sizes.keys() {
+            let Some((width, height)) = view.canonical_axis_measured_size(id) else {
+                return false;
+            };
+            actual.node_sizes.remove(&id);
+            actual.partial_node_sizes.insert(id, [width, height]);
+        }
         // Label measurements belong to the host. The engine owns node and port measurements.
         if self
             .edge_label_sizes
             .values()
+            .chain(
+                self.edge_label_slot_sizes
+                    .values()
+                    .flat_map(BTreeMap::values),
+            )
             .any(|size| !size.is_positive_finite())
         {
             return false;
         }
         actual.edge_label_sizes.clone_from(&self.edge_label_sizes);
+        actual
+            .edge_label_slot_sizes
+            .clone_from(&self.edge_label_slot_sizes);
         if self.visible_nodes.is_none()
             && actual
                 .visible_nodes
@@ -266,6 +317,7 @@ impl LayoutGeometry {
             default_node_size: self.default_node_size,
             origin: self.origin,
             node_sizes: self.node_sizes.clone(),
+            partial_node_sizes: self.partial_node_sizes.clone(),
             all_coordinates_locked: self.all_coordinates_locked,
             locked_coordinates: self.locked_coordinates.clone(),
             view_positions: self.view_positions.clone(),
@@ -378,6 +430,7 @@ impl LayoutGeometry {
     #[must_use]
     pub fn with_node_sizes(mut self, sizes: BTreeMap<NodeId, CanvasSize>) -> Self {
         self.node_sizes = sizes;
+        self.partial_node_sizes.clear();
         self
     }
 
@@ -388,6 +441,38 @@ impl LayoutGeometry {
     ) -> Self {
         self.edge_label_sizes = sizes.into_iter().collect();
         self
+    }
+
+    #[must_use]
+    pub fn with_edge_label_slot_size(
+        mut self,
+        edge: EdgeId,
+        slot: usize,
+        size: CanvasSize,
+    ) -> Self {
+        self.edge_label_slot_sizes
+            .entry(edge)
+            .or_default()
+            .insert(slot, size);
+        self
+    }
+
+    /// Reserve a vertical stack of positive, finite slots in slot order, using the
+    /// widest slot and the sum of heights. Fall back to the legacy measurement
+    /// when no slot is usable or the stack overflows.
+    #[must_use]
+    pub fn resolved_edge_label_size(&self, edge: EdgeId) -> Option<CanvasSize> {
+        self.edge_label_slot_sizes
+            .get(&edge)
+            .and_then(|slots| {
+                slots
+                    .values()
+                    .copied()
+                    .filter(|size| size.is_positive_finite())
+                    .reduce(|a, b| CanvasSize::new(a.width.max(b.width), a.height + b.height))
+            })
+            .filter(|size| size.is_positive_finite())
+            .or_else(|| self.edge_label_sizes.get(&edge).copied())
     }
 
     #[must_use]
@@ -435,6 +520,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn size_snapshot_distinguishes_a_released_axis_from_an_equal_measurement() {
+        use jellyflow::{Graph, MeasurementKind, Node, NodeSizing};
+
+        let mut graph: Graph = Graph::new();
+        let pos = CanvasPoint::default();
+        let id =
+            graph.add_node(Node::new("card", pos, ()).with_sizing(NodeSizing::fixed_height(40.)));
+        let mut view = CanvasView::new();
+        view.sync_graph(&graph);
+        let measure = |view: &mut CanvasView, graph: &Graph, height| {
+            view.set_node_geometry(
+                graph,
+                id,
+                CanvasRect::new(pos, CanvasSize::new(90., height)),
+                None,
+                MeasurementKind::Canonical,
+            );
+        };
+        measure(&mut view, &graph, 40.);
+        graph.nodes.get_mut(&id).unwrap().sizing =
+            NodeSizing::auto().with_fallback(CanvasSize::new(60., 75.));
+        view.sync_graph(&graph);
+        let snapshot = LayoutGeometry::sizes_from_view(&view);
+        assert_eq!(
+            snapshot.node_rect(&graph, id).unwrap().size,
+            CanvasSize::new(90., 75.)
+        );
+        assert!(snapshot.matches_view(&graph, &view));
+        measure(&mut view, &graph, 75.);
+        assert!(!snapshot.matches_view(&graph, &view));
+    }
+
+    #[test]
+    fn invalid_slots_are_ignored_and_an_overflowing_stack_uses_the_legacy_size() {
+        let edge = EdgeId::from_u64(1);
+        let legacy = CanvasSize::new(50., 10.);
+        let geometry = LayoutGeometry::default()
+            .with_edge_label_sizes([(edge, legacy)])
+            .with_edge_label_slot_size(edge, 0, CanvasSize::new(0., 12.))
+            .with_edge_label_slot_size(edge, 1, CanvasSize::new(40., f32::NAN));
+        assert_eq!(geometry.resolved_edge_label_size(edge), Some(legacy));
+        let slot = CanvasSize::new(60., f32::MAX);
+        let geometry = geometry.with_edge_label_slot_size(edge, 2, slot);
+        assert_eq!(geometry.resolved_edge_label_size(edge), Some(slot));
+        let geometry = geometry.with_edge_label_slot_size(edge, 3, slot);
+        assert_eq!(geometry.resolved_edge_label_size(edge), Some(legacy));
+    }
+
+    #[test]
     fn nodes_only_preserves_fold_and_proxy_tables() {
         let frame = NodeId::from_u64(1);
         let member = NodeId::from_u64(2);
@@ -442,7 +576,8 @@ mod tests {
             .with_collapsed_containers([(frame, CanvasSize::new(100.0, 44.0))])
             .with_endpoint_proxies([(member, frame)])
             .with_visible_nodes([frame])
-            .with_edge_label_sizes([(EdgeId::from_u64(1), CanvasSize::new(20.0, 10.0))]);
+            .with_edge_label_sizes([(EdgeId::from_u64(1), CanvasSize::new(20.0, 10.0))])
+            .with_edge_label_slot_size(EdgeId::from_u64(1), 0, CanvasSize::new(20., 10.));
         geometry.view_container_rects.insert(
             frame,
             CanvasRect::new(CanvasPoint::new(12.0, 34.0), CanvasSize::new(140.0, 120.0)),
@@ -453,5 +588,6 @@ mod tests {
         assert_eq!(nodes.visible_nodes, geometry.visible_nodes);
         assert_eq!(nodes.view_container_rects, geometry.view_container_rects);
         assert!(nodes.edge_label_sizes.is_empty());
+        assert!(nodes.edge_label_slot_sizes.is_empty());
     }
 }

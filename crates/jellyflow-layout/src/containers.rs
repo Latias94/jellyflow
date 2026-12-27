@@ -7,7 +7,7 @@ use jellyflow::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::projection::{checked_f32, checked_point, rect_at, resolved_rect};
+use crate::projection::{checked_f32, checked_point, rect_at};
 use crate::{GroupPadding, LayoutGeometry, LayoutResult};
 
 /// Sizing policy governing how container frames are fitted around their members.
@@ -324,6 +324,7 @@ pub(crate) fn fit_frames<S: GraphSource + ?Sized>(
             || layout_anchor == Some(node.id)
             || (node.is_container && options.anchor_node == Some(node.id));
         let mut from_view_rect = false;
+        let measured = base.measured_axes(node.id, base.node_sizes.get(&node.id).copied());
         let current = if visible && node.sizing.is_valid() && valid_origin(node.origin) {
             if node.is_container
                 && let Some(&rect) = base.view_container_rects.get(&node.id)
@@ -331,9 +332,10 @@ pub(crate) fn fit_frames<S: GraphSource + ?Sized>(
                 from_view_rect = true;
                 rect.is_positive_finite().then_some(rect)
             } else {
-                resolved_rect(&node, &base.node_sizes, base.default_node_size)
-                    .ok()
-                    .map(|(rect, _)| rect)
+                let size = node
+                    .sizing
+                    .resolve_axes(measured.unwrap_or_default(), base.default_node_size);
+                rect_at(node.pos, size, node.origin)
             }
         } else {
             None
@@ -343,14 +345,7 @@ pub(crate) fn fit_frames<S: GraphSource + ?Sized>(
                 let pos = if anchored { node.pos } else { placed.pos };
                 let size = placed
                     .size
-                    .filter(|_| {
-                        !collapsed
-                            && (node.is_container
-                                || base
-                                    .node_sizes
-                                    .get(&node.id)
-                                    .is_none_or(|size| !size.is_positive_finite()))
-                    })
+                    .filter(|_| !collapsed && (node.is_container || measured.is_none()))
                     .unwrap_or(rect.size);
                 rect_at(pos, size, node.origin)
             }),

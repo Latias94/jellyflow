@@ -1,4 +1,6 @@
-use jellyflow::{CanvasPoint, CanvasSize, EdgeEndpointPosition, HandlePosition, NodeId, PortId};
+use jellyflow::{
+    CanvasPoint, CanvasSize, EdgeEndpointPosition, EdgeId, HandlePosition, NodeId, PortId,
+};
 use jellyflow_layout::{
     AlignmentAxis, ContainerFitMode, ContainerFitOptions, GroupPadding, LayoutAlgorithm,
     LayoutBudget, LayoutConstraints, LayoutGeometry, LayoutRequest, LayoutScope, MatrixCellPacking,
@@ -14,6 +16,34 @@ fn round_trip<Value: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>
     assert_eq!(
         serde_json::to_value(&decoded).unwrap(),
         serde_json::to_value(value).unwrap()
+    );
+}
+
+#[test]
+fn sparse_label_slots_round_trip_as_nested_json_objects() {
+    let edge = EdgeId::from_u64(12);
+    let legacy = CanvasSize::new(90., 30.);
+    let geometry = LayoutGeometry::default().with_edge_label_sizes([(edge, legacy)]);
+    assert!(
+        serde_json::to_value(&geometry)
+            .unwrap()
+            .get("edge_label_slot_sizes")
+            .is_none()
+    );
+    assert_eq!(geometry.resolved_edge_label_size(edge), Some(legacy));
+    let slot = CanvasSize::new(45., 18.);
+    let geometry = geometry.with_edge_label_slot_size(edge, 12, slot);
+    assert_eq!(geometry.resolved_edge_label_size(edge), Some(slot));
+    let geometry = geometry.with_edge_label_slot_size(edge, 0, CanvasSize::new(54., 12.));
+    round_trip(&geometry);
+    let json = serde_json::to_value(&geometry).unwrap();
+    assert_eq!(
+        json["edge_label_slot_sizes"][edge.to_string()]["12"]["width"],
+        45.
+    );
+    assert_eq!(
+        geometry.resolved_edge_label_size(edge),
+        Some(CanvasSize::new(54., 30.))
     );
 }
 

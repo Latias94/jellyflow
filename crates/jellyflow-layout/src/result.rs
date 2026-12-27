@@ -76,6 +76,9 @@ pub struct LayoutApplyOptions<'a> {
     pub edge_route_border_radius: f32,
     /// Ignore position changes within this Euclidean distance when positive and finite.
     pub position_epsilon: f32,
+    /// Ignore fixed-size changes within this distance on both axes, preserving fallback edits.
+    /// Disabled by default and for negative or non-finite values.
+    pub size_epsilon: Option<f32>,
     /// Persist concrete bilateral wings without changing branch parents or sibling order.
     pub persist_resolved_sides: bool,
     /// Overrides the request's fitting policy when `include_container_sizes` is enabled.
@@ -103,6 +106,7 @@ impl<'a> LayoutApplyOptions<'a> {
             include_edge_routes: false,
             edge_route_border_radius: 0.0,
             position_epsilon: 0.0,
+            size_epsilon: None,
             persist_resolved_sides: false,
             fit_containers: None,
         }
@@ -151,6 +155,27 @@ impl<'a> LayoutApplyOptions<'a> {
     pub const fn with_position_epsilon(mut self, epsilon: f32) -> Self {
         self.position_epsilon = epsilon;
         self
+    }
+
+    #[must_use]
+    pub const fn with_size_epsilon(mut self, epsilon: f32) -> Self {
+        self.size_epsilon = Some(epsilon);
+        self
+    }
+
+    fn sizes_match(&self, current: NodeSizing, proposed: NodeSizing) -> bool {
+        if current == proposed {
+            return true;
+        }
+        let Some(epsilon) = self.size_epsilon.filter(|e| e.is_finite() && *e >= 0.0) else {
+            return false;
+        };
+        let (Some(a), Some(b)) = (current.explicit_size(), proposed.explicit_size()) else {
+            return false;
+        };
+        current.fallback == proposed.fallback
+            && (a.width - b.width).abs() <= epsilon
+            && (a.height - b.height).abs() <= epsilon
     }
 }
 
@@ -560,8 +585,9 @@ impl LayoutResult {
             {
                 moves.push((node.id, pos));
             }
-            if let Some(sizing) =
-                sizing.filter(|sizing| sizing.is_valid() && *sizing != node.sizing)
+            if let Some(sizing) = sizing
+                && sizing.is_valid()
+                && !options.sizes_match(node.sizing, sizing)
             {
                 changes.push(GraphChange::ResizeNode {
                     node: node.id,
@@ -680,17 +706,15 @@ fn validate_node_placement<S: GraphSource + ?Sized>(
     if jellyflow::node_bounds_checked(pos, authored, node.origin).is_none() {
         return Err(LayoutError::InvalidGeometry);
     }
-    let fallback = geometry.map_or(CanvasSize::new(1.0, 1.0), |g| g.default_node_size);
     let resolved = size_override.unwrap_or_else(|| {
         if node.is_container
             && let Some(&rect) = geometry.and_then(|g| g.view_container_rects.get(&id))
         {
             return rect.size;
         }
-        node.sizing.resolve(
-            geometry.and_then(|g| g.node_sizes.get(&id).copied()),
-            fallback,
-        )
+        geometry.map_or(authored, |g| {
+            g.resolved_node_size(&node, g.node_sizes.get(&id).copied())
+        })
     });
     if jellyflow::node_bounds_checked(pos, resolved, node.origin).is_none() {
         return Err(LayoutError::InvalidGeometry);

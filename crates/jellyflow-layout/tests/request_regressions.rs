@@ -241,6 +241,147 @@ fn after_moves_restores_pinned_nested_frames_and_fits_their_owner() {
 }
 
 #[test]
+fn released_axes_use_authored_fallback_in_projection_and_fitting() {
+    let mut graph: Graph = Graph::new();
+    let owner = graph.add_node(frame(0., 0., 500., 400.));
+    let id = graph.add_node(card(0., 0.).with_container(owner).with_fixed_width(120.));
+    let mut view = CanvasView::new();
+    view.sync_graph(&graph);
+    view.set_node_geometry(
+        &graph,
+        id,
+        CanvasRect::new(CanvasPoint::default(), CanvasSize::new(120., 80.)),
+        None,
+        MeasurementKind::Canonical,
+    );
+    graph.nodes.get_mut(&id).unwrap().sizing = NodeSizing {
+        width: AxisSize::range(Some(160.), None),
+        height: AxisSize::Auto,
+        fallback: Some(CanvasSize::new(130., 55.)),
+    };
+    view.sync_graph(&graph);
+    assert_eq!(
+        view.canonical_axis_measured_size(id),
+        Some((None, Some(80.)))
+    );
+    let expected = CanvasSize::new(160., 80.);
+    assert_eq!(
+        LayoutGeometry::default()
+            .node_rect(&graph, id)
+            .unwrap()
+            .size,
+        CanvasSize::new(160., 55.)
+    );
+    let fit = ContainerFitOptions::new(ContainerFitMode::Tight, GroupPadding::all(0.));
+    for geometry in [
+        LayoutGeometry::sizes_from_view(&view),
+        LayoutGeometry::from_view(&graph, &view),
+    ] {
+        let geometry: LayoutGeometry =
+            serde_json::from_str(&serde_json::to_string(&geometry).unwrap()).unwrap();
+        assert_eq!(geometry.node_rect(&graph, id).unwrap().size, expected);
+        assert_eq!(
+            fit_containers(
+                &graph,
+                &ContainerFitGeometry::from_geometry(&geometry),
+                &fit
+            ),
+            [GraphChange::ResizeNode {
+                node: owner,
+                sizing: NodeSizing::fixed_size(expected)
+            }]
+        );
+        let request = LayoutRequest::freeform()
+            .with_scope(LayoutScope::nodes([id]))
+            .with_geometry(geometry);
+        assert_eq!(layout(&graph, &request).unwrap().nodes[0].size, expected);
+    }
+}
+
+#[test]
+fn size_epsilon_only_suppresses_fixed_resizes_with_unchanged_fallback() {
+    let mut graph: Graph = Graph::new();
+    let id = graph.add_node(frame(0., 0., 100., 60.));
+    let size = CanvasSize::new(100.25, 59.5);
+    let result = LayoutResult::default()
+        .with_nodes([LayoutNodePosition::new(
+            id,
+            CanvasPoint::default(),
+            CanvasPoint::new(50.125, 29.75),
+            size,
+        )])
+        .with_solved_containers([id]);
+    let resize = [GraphChange::ResizeNode {
+        node: id,
+        sizing: NodeSizing::fixed_size(size),
+    }];
+    let options = LayoutApplyOptions::default();
+    assert_eq!(options.size_epsilon, None);
+    assert_eq!(result.try_into_changes(&graph, &options).unwrap(), resize);
+    for epsilon in [0., 0.49, -1., f32::INFINITY, f32::NAN] {
+        let options = LayoutApplyOptions::default().with_size_epsilon(epsilon);
+        assert_eq!(result.try_into_changes(&graph, &options).unwrap(), resize);
+    }
+    for epsilon in [0.5, 1.] {
+        let options = LayoutApplyOptions::default().with_size_epsilon(epsilon);
+        assert!(
+            result
+                .try_into_changes(&graph, &options)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let options = options.with_size_epsilon(1000.);
+    for sizing in [
+        NodeSizing::auto(),
+        NodeSizing::fixed_width(100.),
+        NodeSizing::fixed(100., 60.).with_fallback(size),
+    ] {
+        graph.nodes.get_mut(&id).unwrap().sizing = sizing;
+        assert_eq!(result.try_into_changes(&graph, &options).unwrap(), resize);
+    }
+}
+
+#[test]
+fn stamped_fit_respects_size_epsilon_and_host_label_slots() {
+    use jellyflow::CanvasEngine;
+    use jellyflow_layout::layout_stamped;
+
+    let mut graph: Graph = Graph::new();
+    let owner = graph.add_node(frame(0., 0., 40.25, 30.));
+    let member = graph.add_node(card(0., 0.).with_container(owner));
+    let other = graph.add_node(card(200., 0.));
+    let edge = graph.add_edge(Edge::between_nodes(member, other));
+    let store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::default();
+    engine.sync(&store);
+    let geometry = LayoutGeometry::from_view(&store, engine.view()).with_edge_label_slot_size(
+        edge,
+        1,
+        CanvasSize::new(60., 18.),
+    );
+    let request = LayoutRequest::freeform()
+        .with_scope(LayoutScope::nodes([member]))
+        .with_geometry(geometry)
+        .with_edge_routes(false);
+    let solve = layout_stamped(&store, &request, Some(&engine)).unwrap();
+    let fit = ContainerFitOptions::new(ContainerFitMode::Tight, GroupPadding::all(0.));
+    let options = LayoutApplyOptions::fitted(&request.geometry, fit);
+    let prepared = solve.prepare_apply(&engine, &store, &options).unwrap();
+    assert_eq!(
+        prepared.batch().changes,
+        [GraphChange::ResizeNode {
+            node: owner,
+            sizing: NodeSizing::fixed(40., 30.)
+        }]
+    );
+    let prepared = solve
+        .prepare_apply(&engine, &store, options.with_size_epsilon(0.5))
+        .unwrap();
+    assert!(prepared.batch().changes.is_empty());
+}
+
+#[test]
 fn fitted_layout_prefers_valid_card_measurements_over_placement_sizes() {
     let mut graph: Graph = Graph::new();
     let owner = graph.add_node(frame(0.0, 0.0, 600.0, 400.0));

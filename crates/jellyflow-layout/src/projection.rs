@@ -489,6 +489,10 @@ impl PreparedRun {
                 && visible.contains(&from)
                 && visible.contains(&to)
             {
+                #[cfg(feature = "shoal")]
+                if let Some(slots) = geometry.edge_label_slot_sizes.get(&edge.id) {
+                    work.charge(slots.len())?;
+                }
                 edges.push(PreparedEdge {
                     id: edge.id,
                     source: from,
@@ -497,9 +501,7 @@ impl PreparedRun {
                     proxied: from != edge.source || to != edge.target,
                     #[cfg(feature = "shoal")]
                     label_size: geometry
-                        .edge_label_sizes
-                        .get(&edge.id)
-                        .copied()
+                        .resolved_edge_label_size(edge.id)
                         .filter(|size| size.is_positive_finite()),
                     #[cfg(feature = "shoal")]
                     ports: (
@@ -1296,12 +1298,16 @@ fn port_constraint<S: GraphSource + ?Sized>(
                 .port_anchors
                 .get(&id)
                 .map_or_else(|| port.resolved_side(), |anchor| anchor.position),
-            ratio: geometry
-                .port_ratios
-                .get(&id)
-                .copied()
-                .filter(|r| r.is_finite())
-                .map(|r| f64::from(r.clamp(0.0, 1.0))),
+            ratio: Some(f64::from(
+                geometry
+                    .port_ratios
+                    .get(&id)
+                    .copied()
+                    .filter(|r| r.is_finite())
+                    .map(|r| r.clamp(0.0, 1.0))
+                    .or_else(|| port.fallback_ratio.filter(|r| (0.0..=1.0).contains(r)))
+                    .unwrap_or(0.5),
+            )),
         }),
         EdgeAnchor::Floating(_) => None,
     }
@@ -1371,7 +1377,11 @@ pub(crate) fn resolved_rect(
     node_sizes: &BTreeMap<NodeId, CanvasSize>,
     fallback: CanvasSize,
 ) -> Result<(CanvasRect, (f32, f32)), LayoutError> {
-    expanded_rect(node, node.pos, node_sizes.get(&node.id).copied(), fallback)
+    let measured = node_sizes
+        .get(&node.id)
+        .copied()
+        .filter(|size| size.is_positive_finite());
+    expanded_rect(node, node.pos, node.sizing.resolve(measured, fallback))
 }
 
 pub(crate) struct ResolvedNodeRect {
@@ -1397,8 +1407,7 @@ pub(crate) fn resolve_node_rect(
             let (rect, origin) = expanded_rect(
                 node,
                 geometry.position_of(node),
-                measured,
-                geometry.default_node_size,
+                geometry.resolved_node_size(node, measured),
             )?;
             (rect, origin, false)
         };
@@ -1428,11 +1437,8 @@ pub(crate) fn resolve_node_rect(
 fn expanded_rect(
     node: &NodeFacts<'_>,
     pos: CanvasPoint,
-    measured: Option<CanvasSize>,
-    fallback: CanvasSize,
+    size: CanvasSize,
 ) -> Result<(CanvasRect, (f32, f32)), LayoutError> {
-    let measured = measured.filter(|size| size.is_positive_finite());
-    let size = node.sizing.resolve(measured, fallback);
     let origin = normalized_origin(node.origin);
     let rect = rect_at(pos, size, origin).ok_or(LayoutError::InvalidNodeGeometry(node.id))?;
     Ok((rect, origin))
@@ -1503,6 +1509,45 @@ mod tests {
     use super::*;
     use crate::{TimelineOptions, matrix, timeline};
     use jellyflow::{Graph, Node};
+
+    #[cfg(feature = "shoal")]
+    #[test]
+    fn shoal_projects_distinct_port_estimates_and_stacked_labels() {
+        use jellyflow::{Edge, HandlePosition, Port, PortDirection};
+
+        let mut graph: Graph = Graph::new();
+        let a = graph.add_node(Node::new("a", CanvasPoint::default(), ()));
+        let b = graph.add_node(Node::new("b", CanvasPoint::default(), ()));
+        let input = graph.add_port(Port::new(b, "in", PortDirection::In));
+        let [(upper, first), (_, second)] =
+            [("upper", 0.25), ("lower", 0.75)].map(|(name, ratio)| {
+                let port = graph.add_port(
+                    Port::new(a, name, PortDirection::Out)
+                        .with_side(HandlePosition::Right)
+                        .with_fallback_ratio(ratio),
+                );
+                (port, graph.add_edge(Edge::between_ports(a, port, b, input)))
+            });
+        let geometry = LayoutGeometry::default()
+            .with_edge_label_sizes([(first, CanvasSize::new(1., 1.))])
+            .with_edge_label_slot_size(first, 0, CanvasSize::new(30., 10.))
+            .with_edge_label_slot_size(first, 2, CanvasSize::new(20., 15.));
+        for (geometry, expected) in [
+            (geometry.clone(), 0.25),
+            (geometry.with_port_ratios([(upper, 0.125)]), 0.125),
+        ] {
+            let request = LayoutRequest::shoal().with_geometry(geometry);
+            let run = PreparedRun::prepare(&graph, &request, &mut WorkBudget::new(None)).unwrap();
+            let edge = |id| run.input.edges.iter().find(|edge| edge.id == id).unwrap();
+            assert_eq!(edge(first).label_size, Some(CanvasSize::new(30., 25.)));
+            for (id, ratio) in [(first, expected), (second, 0.75)] {
+                let port = edge(id).ports.0.unwrap();
+                assert_eq!(port.side, HandlePosition::Right);
+                assert_eq!(port.ratio, Some(ratio));
+                assert_eq!(edge(id).ports.1.unwrap().ratio, Some(0.5));
+            }
+        }
+    }
 
     #[test]
     fn full_scans_break_on_the_first_unaffordable_visit() {
