@@ -4,9 +4,11 @@ Headless, synchronous editing for ordered forests in [Jellyflow](https://github.
 The default build enables no optional layout backends. The optional `shoal` feature forwards to
 `jellyflow-layout/shoal`. Both the editor and its view queries work without a window or a clock.
 
-## v0.18.0 atomic commits & projected mindmaps
+## Atomic commands, themes & projected mindmaps
 
-Call `apply_mindmap_plan_to_engine` to commit a `MindmapPlan` against any `MindmapCommitTarget`, sync locally via `sync_local_receipt_selecting`, compensate world shift, animate, and return a `MindmapCommitReport` (including `CanvasEffects`) in one step. Use `CanvasProfile::projected_mindmap()` or `projected_outline()` (`LayoutCoordinatePolicy::ProjectedView`) when a pane should project branches without persisting freeform `MoveNodes` drags. For external drops, plan with `try_plan_external_mindmap_drop` (only `Ok(None)` permits fallback) and implement `MindmapCommitTarget` using `PendingNodePlacement::into_node`.
+Call `apply_mindmap_command_to_engine` (with a host node factory) or `apply_mindmap_plan_to_engine` to commit edits against any `MindmapCommitTarget`, sync locally via `sync_local_receipt_selecting`, compensate world shift, animate, and return a `MindmapCommitReport` (including `CanvasEffects`) in one step. Use `CanvasProfile::projected_mindmap()` or `projected_outline()` (`LayoutCoordinatePolicy::{ProjectedView, ProjectedNodesOnly}`) when a pane should project branches without persisting freeform `MoveNodes` drags.
+
+Configure spacing density with `MindmapDensity::{Compact, Comfortable, Airy}` and `MindmapPolicy::root_rank_gap`. Apply themes consistently across native panes and headless SVG with `MindmapTheme::{apply_to_profile, to_canvas_palette, to_edge_style_with_index, resolve_fallback_underline}` (`neutral_trunk` applies only to `SharedTrunkPaintItem::is_root_trunk()`, preserving nested branch colors across focus hoisting) and `resolve_node_style_from_view`. For external drops, preview ghost slots with `plan_ghost_slot_with_spec`, plan commits with `try_plan_external_mindmap_drop_with_position` / `ContainerDropPlacement` (only `Ok(None)` permits fallback), and materialize payloads via `PendingNodePlacement::{apply_to_node, into_node}`.
 
 ## Fold and reveal
 

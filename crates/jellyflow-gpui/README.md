@@ -22,11 +22,11 @@ Use `with_drop_handler(|target, view, request| ...)` to inspect live `&CanvasVie
 
 For applications built on GPUI Kit, use the `jellyflow-gpui-kit` package.
 
-## v0.18.0 zero-alloc frames, `CachedRasterSlot` & tactile craft
+## Shared core rendering, `CachedRasterSlot` & tactile craft
 
-- **Zero-alloc pipeline & shared core primitives**: Reuses caller-owned `MountPlan`, `FramePlan`, measurement buffers, and `jellyflow::{paint, stroke, routing, grid}` primitives (`resolve_edge_ink`, `prepare_edge_stroke_into`, `EdgeLabelPass`, `InteractionOverlayScene`, `DropPreviewScene`), driven by orthogonal `CanvasWake`.
+- **Zero-alloc pipeline & shared core primitives**: Reuses caller-owned `MountPlan`, `FramePlan`, `EdgeInkPlan<Hsla>`, measurement buffers, and `jellyflow::{paint, stroke, routing, grid}` primitives (`EdgePaintPlan::draw_order()`, `build_bridge_path_into`, `prepare_crossing_fades_into`, `EdgeLabelPass`, `InteractionOverlayScene`, `DropPreviewScene`, and shared exiting/indicator/minimap visual helpers), driven by orthogonal `CanvasWake`.
 - **Zoom-frozen media caching**: Pair `CachedRasterSlot::for_canvas(...)` (wrapping `jellyflow::RasterSlot`) with `is_raster_frozen()` to serve cached `RenderImage`s during zoom springs and refresh crisply on `ViewportSettled`.
-- **Tactile craft & customizable keymaps**: Defaults to `ResizeHandleStyle::CornersWithEdgeHit` and progressive connect handles (`ConnectTriggerMode::ClickEmitOrDrag`, universal occluder/minimap/LOD/small-card culling); configure `CanvasAppearance::with_comfortable_hit_targets()` / `with_min_hit_size`, `with_keymap_overrides`, and `with_key_resolver`.
+- **Tactile craft, projected views & customizable keymaps**: Defaults to `ResizeHandleStyle::CornersWithEdgeHit` and progressive connect handles (`ConnectTriggerMode::ClickEmitOrDrag`, universal occluder/minimap/LOD/small-card culling); supports `LayoutCoordinatePolicy::{ProjectedView, ProjectedNodesOnly}`, mid-gesture `Space` panning, `CanvasAppearance::with_comfortable_hit_targets()` / `with_min_hit_size`, `with_keymap_overrides`, and `with_key_resolver`.
 - **Split panes**: Share the document entity across canvases, observe `FlowCanvasEvent::DocumentCommitted` and `MeasurementDelta`, call `NodeViewCache::sync_document` on document reloads, and use `bookmark_cloned` / `try_engine_mut`. The frame pump resumes automatically when a hidden window returns.
 
 ## Accessibility, motion and diagnostics

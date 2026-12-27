@@ -4,10 +4,10 @@ Unstyled immediate-mode [`egui`](https://github.com/emilk/egui) (`0.38`) adapter
 
 Live interactive playground: <https://frankorz.com/jellyflow/demo/>
 
-## v0.18.0 zero-alloc frames, shared primitives & keymaps
+## Shared core rendering, tactile craft & WASM parity
 
-- **Zero-alloc loop & shared core primitives**: Reuses caller-owned frame and measurement buffers (`begin_frame_into` / `finish_frame_measurements_into`), schedules repaints and settle wakes from orthogonal `CanvasWake`, and paints edges, markers, labels, drop previews, and overlays through shared `jellyflow::{paint, stroke, routing, grid}` builders alongside core `ImeState` and `ClipboardOwnershipTracker`.
-- **Tactile craft, keymaps, pressure & SWR caching**: Defaults to `ResizeHandleStyle::CornersWithEdgeHit` and progressive connect handles (`ConnectTriggerMode::ClickEmitOrDrag`, universal occluder/minimap/LOD/small-card culling); supports `with_keymap_overrides`, `with_key_resolver`, `PointerSample::pressure` forwarding into `ToolMode::Custom`, and `is_raster_frozen()` paired with `jellyflow::RasterSlot`.
+- **Zero-alloc loop & shared core primitives**: Reuses caller-owned frame, measurement, and `EdgeInkPlan<Color32>` buffers (`begin_frame_into` / `finish_frame_measurements_into`), schedules repaints and settle wakes from orthogonal `CanvasWake`, and paints edges, trunks, crossings, markers, built-in labels, drop previews, and overlays through shared `jellyflow::{paint, stroke, routing, grid}` builders alongside core `ImeState` and `ClipboardOwnershipTracker`.
+- **Tactile craft, projected views, keymaps & SWR caching**: Defaults to `ResizeHandleStyle::CornersWithEdgeHit` and progressive connect handles (`ConnectTriggerMode::ClickEmitOrDrag`, universal occluder/minimap/LOD/small-card culling); supports `LayoutCoordinatePolicy::{ProjectedView, ProjectedNodesOnly}`, mid-gesture `Space` panning, `with_keymap_overrides`, `with_key_resolver`, `PointerSample::pressure` forwarding into `ToolMode::Custom`, and `is_raster_frozen()` paired with `jellyflow::RasterSlot`.
 - **Split panes**: Keep one `FlowCanvasState` per pane with a stable `with_id_salt`. Graph copies stay scoped to the loaded document. Process `FlowCanvasResponse::committed_receipts` in order, use `measurement_delta` for local reflow, and localize via `CanvasA11yFormatter` and `DropPreviewLabels`.
 
 ## Features

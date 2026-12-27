@@ -17,10 +17,10 @@ editor. A standalone canvas provides a text-selection layer. A window whose root
 
 The canvas, renderer hooks (`with_drop_handler` receiving `&CanvasView`, `with_edge_splice_resolver`, `with_minimap_overlay_painter`, `with_keymap_overrides`, `with_key_resolver`, `CanvasPaintContext::paint_path_commands`), `CachedRasterSlot`, zoom-aware `NodeRenderContext` helpers, safe-area popovers, `key_sample_from_keystroke`, `frame_stats()`, and presets match the official GPUI adapter, with Kit-native element and entity types. Shared canvas sources are maintained in `jellyflow-gpui`. Run `python3 tools/sync_gpui_sources.py` after editing them, and `python3 tools/sync_gpui_sources.py --check` to verify the mirror.
 
-## v0.18.0 `gpui-kit 1.1`, `CachedRasterSlot` & tactile craft
+## `gpui-kit 1.1`, shared core rendering & tactile craft
 
-- **Upgraded backend & zero-alloc pipeline**: Targets `gpui-kit 1.1.0` (`gpui-pre` default on official `gpui 0.3`, or `gpui-fast 0.1.24`), reuses zero-alloc core frame/measurement buffers and shared `jellyflow::{paint, stroke, routing, grid}` primitives, and drives scheduling from orthogonal `CanvasWake`.
-- **Zoom-frozen media caching & tactile craft**: Use `CachedRasterSlot::for_canvas(...)` + `is_raster_frozen()` for crisp post-zoom card bitmaps; customize `ResizeHandleStyle`, progressive connect handles, `CanvasAppearance::with_comfortable_hit_targets()`, `with_keymap_overrides`, and `with_key_resolver`.
+- **Upgraded backend & zero-alloc pipeline**: Targets `gpui-kit 1.1.0` (`gpui-pre` default on official `gpui 0.3`, or `gpui-fast 0.1.24`), reuses caller-owned `MountPlan`, `FramePlan`, `EdgeInkPlan<Hsla>`, measurement buffers, and shared `jellyflow::{paint, stroke, routing, grid}` primitives (`EdgePaintPlan::draw_order()`, core crossing bridges/fades, and exiting/indicator/minimap visual helpers), driven by orthogonal `CanvasWake`.
+- **Zoom-frozen media caching & tactile craft**: Use `CachedRasterSlot::for_canvas(...)` + `is_raster_frozen()` for crisp post-zoom card bitmaps; supports `LayoutCoordinatePolicy::{ProjectedView, ProjectedNodesOnly}`, mid-gesture `Space` panning, `ResizeHandleStyle`, progressive connect handles, `CanvasAppearance::with_comfortable_hit_targets()`, `with_keymap_overrides`, and `with_key_resolver`.
 - **Split panes**: Share the document entity across canvases, observe `FlowCanvasEvent::DocumentCommitted` and `MeasurementDelta`, call `NodeViewCache::sync_document` on reloads, confine native text selection to the owning pane hitbox, and use `EndEditFocusPolicy::Preserve` for asynchronous editor completions. The frame pump resumes when a hidden window returns.
 
 ## Accessibility, motion and diagnostics

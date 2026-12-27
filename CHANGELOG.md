@@ -8,6 +8,37 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.21.0] - 2026-12-27
+
+Cross-platform rendering parity and headless ergonomics release lifting shared trunk width resolution, unified frame edge ink, pure-math tapered stroke outlines, detached render snapshots, per-axis auto-sizing fallbacks, underline baseline alignment, touch gesture translation, and SVG/adapter parity into core across all six crates. See [ADR-0011](https://github.com/Latias94/jellyflow/blob/v0.21.0/docs/adr/0011-v021-cross-platform-parity-and-headless-ergonomics.md) and the [v0.21 cross-platform & headless parity recipes](https://github.com/Latias94/jellyflow/blob/v0.21.0/docs/best-practices.md#cross-platform--headless-parity-recipes).
+
+### Added
+
+- Shared edge ink and pure-math stroke primitives (`jellyflow`): Added pane-owned, zero-allocation `EdgeInkPlan<C>` (`EdgeInkPlanOptions`, `resolve_frame_into`) with lock-free `TrunkStyleAccumulator<C>` exiting-leg junction retention, canonical `EdgePaintPlan::draw_order()` (`EdgePaintOrderItem`), `EdgeStyleTarget::ports()`, pure-math tapered ribbons and crossing geometry (`tapered_stroke_outlines`, `walk_tapered_stroke_outlines_into`, `build_bridge_path_into`, `prepare_crossing_fades_into`, `EdgeCrossingGap::fraction`), and shared visual helpers (`resolve_exiting_node_style`, `resolve_indicator_geometry`, panic-free `resolve_minimap_node_ink`, `rounded_rect_outline_into`).
+- Pre-measurement sizing, underline baselines, and port fallback anchors (`jellyflow`, `jellyflow-layout`): Added `NodeSizing::with_fallback` (`fallback: Option<CanvasSize>`, `resolve_axes`), `CanvasEngine::{default_node_size, set_default_node_size}`, `BranchAttachment::bottom_underline_ratio` (`baseline_ratio`, `with_baseline_ratio`, `with_inset_px`, `underline_y`), `Port::with_fallback_ratio` (`fallback_ratio`, `PortFacts::fallback_ratio`, `GraphValidationError::InvalidPortFallbackRatio`, honored across routing, hit testing, Shoal layout, and live connection previews), `MeasuredPort::from_view_rect`, `GraphStore::node_ports`, `LayoutGeometry::{sizes_only, resolve_node_size, edge_label_slot_sizes, resolved_edge_label_size}`, and `LayoutApplyOptions::size_epsilon`.
+- Detached render snapshots, hierarchy/trunk metadata, and touch helpers (`jellyflow`): Added `EdgePaintPlan::{detach, path_detached, structural_underline_segment, edge_crossings}`, `FramePlan::detach`, `build_edge_paint_plan_with_options`, `SharedTrunkPaintItem::{parent_branch_depth, parent_is_summary, root_branch, is_root_trunk}`, `NodeLayoutItem::{hierarchy_depth, is_summary, measured, fold_badge_count}`, `EdgePaintItem::{target_side, has_underline_segment}`, `ExitingEdgeItem::trunk_group`, `CanvasView::branch_metadata`, `TouchGestureTranslator` (`TouchId`, `TouchPhase`), `CanvasProfile::with_touch_defaults`, `FitGeometry::{Presented, Resting}`, `GestureSettings::{double_click_timeout_secs, double_click_slop_px}`, `SceneSettings::{reconnect_knob_min_span_px, reconnect_knob_inset_px}`, and SVG `LabelKnockoutScope::{AllIntersectingInk, OwnEdge}`.
+- Mindmap styling, atomic factory commits, and external drop placement (`jellyflow-mindmap`): Added `ResolvedUnderline` / `MindmapTheme::resolve_fallback_underline`, `resolve_node_style_from_view`, `MindmapSkeleton::summary_bracket_shape`, `MindmapTheme::apply_to_profile`, `MindmapPolicy::layout_algorithm`, `PendingNodePlacement::apply_to_node`, `PendingNodeSpec::with_fallback_from_hint`, `apply_mindmap_command_to_engine`, `plan_ghost_slot_with_spec`, and `ContainerDropPlacement::{ClampToRelease, PreserveProvidedPosition}` (`try_plan_external_mindmap_drop_with_position`).
+
+### Changed
+
+- Unified `jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`, and headless SVG export onto `EdgeInkPlan<C>`, `EdgePaintPlan::draw_order()`, core bridge/fade stroke builders, and shared exiting/indicator/minimap visual helpers, removing duplicated adapter-local ink and crossing pipelines across all backends and showcase examples (`study-canvas`, `shader-graph`, `egui-studio`).
+- Per-axis `NodeSizing` resolution now prefers valid canonical axis measurements before node-level `fallback` and pane `default_node_size` without marking fallback estimates as measured; `LayoutGeometry::sizes_from_view` preserves lone single-axis measurements across document edits, local mindmap reflows, wrap solves, and timeline container checks.
+- `MindmapTheme::to_edge_style_with_index` now applies `neutral_trunk` exclusively when `SharedTrunkPaintItem::is_root_trunk()` is true (non-summary document root at depth `0` with at least one structural member), so nested and summary trunks inherit branch colors consistently across focus hoisting and headless SVG export.
+
+### Fixed
+
+- Fixed `BranchLayoutMode::Radial` downgrading `EdgeRoute::OrganicTrunk { underline: true }` emitting a stray 16-unit horizontal target stub instead of terminating cleanly at the target anchor.
+- Fixed `export_svg_with` ignoring `EdgeStyle` reset bits and explicit marker backoff overrides on merged shared trunks, drawing summary brackets out of order relative to elevated edges, and omitting `BackgroundVignette`, and updated the rainbow SVG export recipe in `docs/best-practices.md` to use `document_root_branch_indices` and `to_edge_style_with_index`.
+- Fixed departing shared-trunk legs losing junction width continuity when surviving siblings restyle on the same frame by retaining prior leg junctions per pane in `TrunkStyleAccumulator<C>`.
+- Fixed `jellyflow-gpui` / `jellyflow-gpui-kit` exiting-edge layer ordering and group-resize outline dash parity, and aligned `jellyflow-egui` `DropIntent::AsChild` drop preview styling with attach targets.
+
+### Breaking Changes
+
+- Added `baseline_ratio: Option<f32>` to `BranchAttachment::BottomUnderline`; destructuring patterns without `..` should add `..` or construct the variant with `BranchAttachment::bottom_underline` / `BranchAttachment::bottom_underline_ratio`.
+- Added `pub fallback: Option<CanvasSize>` to `NodeSizing` and `pub fallback_ratio: Option<f32>` to `Port<P>` (both `#[serde(default)]` and JSON-compatible); exhaustive struct literals should include `fallback: None` / `fallback_ratio: None` or use the builder constructors (`NodeSizing::auto()`, `Port::new(...)`).
+
+---
+
 ## [0.20.0] - 2026-12-26
 
 Major architecture release unifying endpoint fan-out across authored and derived branches, adding organic shared trunks with continuous junction widths, introducing zero-allocation obstacle-aware overlay placement with docking fallbacks and tri-state offscreen indicators, and consolidating the cross-backend styling and SVG stroke pipeline across all six crates. See [ADR-0010](docs/adr/0010-v020-unified-routing-trunks-placement-and-styling.md) and the [v0.20 host recipes](docs/best-practices.md#v020-host-recipes).
@@ -695,7 +726,8 @@ Initial public release establishing the headless graph engine, adapter boundary,
 
 ---
 
-[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/Latias94/jellyflow/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/Latias94/jellyflow/compare/v0.19.2...v0.20.0
 [0.19.2]: https://github.com/Latias94/jellyflow/compare/v0.19.1...v0.19.2
 [0.19.1]: https://github.com/Latias94/jellyflow/compare/v0.19.0...v0.19.1

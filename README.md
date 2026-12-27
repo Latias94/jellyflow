@@ -8,11 +8,20 @@
 [![MSRV](https://img.shields.io/badge/rustc-1.95+-orange.svg?logo=rust)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-Jellyflow is a synchronous, renderer-agnostic Rust engine for **spatial graph canvases, visual research workspaces, mindmaps, comparison matrices, swimlane timelines and node-graph editors**. One headless document model powers completely different visual paradigms—from extraction trees and knowledge graphs to compound DAGs, 2D synthesis matrices & quadrants, automatic swimlane timelines and typed-port shader editors—rendered natively with official GPUI `0.3`, `gpui-kit 1.1`, `egui 0.38` (desktop & WebAssembly), or your own UI.
+Jellyflow is a synchronous, renderer-agnostic Rust engine for **spatial graph canvases, visual research workspaces, mindmaps, comparison matrices, swimlane timelines and node-graph editors**. One headless document model powers completely different visual paradigms—from extraction trees and knowledge graphs to compound DAGs, 2D synthesis matrices & quadrants, automatic swimlane timelines and typed-port shader editors—rendered natively with official GPUI `0.3`, `gpui-kit 1.1`, `egui 0.38` (desktop & WebAssembly), headless SVG, or custom mobile/FFI hosts.
 
 [**Overview & Benchmarks**](https://frankorz.com/jellyflow/#benchmarks) · [**Live WASM Demo**](https://frankorz.com/jellyflow/demo/#research) ([Research](https://frankorz.com/jellyflow/demo/#research) · [Mindmap](https://frankorz.com/jellyflow/demo/#mindmap) · [Study](https://frankorz.com/jellyflow/demo/#study) · [Shader](https://frankorz.com/jellyflow/demo/#shader) · [5K Stress](https://frankorz.com/jellyflow/demo/#stress)) · [**Architecture**](ARCHITECTURE.md) · [**Best Practices**](docs/best-practices.md) · [**Changelog**](CHANGELOG.md)
 
 ![Jellyflow Multi-Paradigm Spatial Canvas Engine — Extraction Tree, Bidirectional Knowledge Graph, Academic Genealogy Timeline, and PBR Shader Graph](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/jellyflow-hero.png)
+
+## What's new in v0.21.0
+
+- **Shared edge ink & pure-math tapered stroke outlines**: Lift pane-owned, zero-allocation `EdgeInkPlan<C>` (`resolve_frame_into`, lock-free `TrunkStyleAccumulator<C>` exit junction retention), canonical `EdgePaintPlan::draw_order()`, and pure-math geometry (`tapered_stroke_outlines`, `walk_tapered_stroke_outlines_into`, `build_bridge_path_into`, `prepare_crossing_fades_into`, plus shared exiting/indicator/minimap visual helpers) into core so GPUI, `gpui-kit`, `egui`, SVG, and mobile/FFI renderers share identical tapered brushes, crossings, and layer order.
+- **Pre-measurement sizing, underline baselines & port fallback anchors**: Carry node-level estimates on `NodeSizing::with_fallback` with per-axis canonical measurement preservation (`resolve_axes`, `LayoutGeometry::sizes_from_view` / `sizes_only`), align structural/outline/bracket ink via `BranchAttachment::bottom_underline_ratio` (`underline_y`), and place unmeasured sockets consistently across routing, Shoal layout, hits, and live previews with `Port::with_fallback_ratio`.
+- **Detached render snapshots, root-only neutral trunks & touch translation**: Hand off self-contained `FramePlan::detach()` / `EdgePaintPlan::detach()` snapshots across async or FFI boundaries, gate root-level neutral trunk styling on `SharedTrunkPaintItem::is_root_trunk()` (preserving nested branch colors across focus hoisting and SVG export), and translate multi-touch streams into single-pointer + pinch input via `TouchGestureTranslator` and `CanvasProfile::with_touch_defaults()`.
+- **Mindmap, layout & SVG parity**: Add `apply_mindmap_command_to_engine`, `plan_ghost_slot_with_spec`, `ContainerDropPlacement`, `MindmapTheme::{apply_to_profile, resolve_fallback_underline}`, JSON-safe `LayoutGeometry::edge_label_slot_sizes`, `LayoutApplyOptions::size_epsilon`, `LabelKnockoutScope`, and `BackgroundVignette` SVG export.
+
+[Cross-platform & headless recipes](docs/best-practices.md#cross-platform--headless-parity-recipes) · [Architecture decisions](docs/adr/0011-v021-cross-platform-parity-and-headless-ergonomics.md) · [Full changelog](CHANGELOG.md#0210---2026-12-27)
 
 ## What's new in v0.20.0
 
@@ -23,24 +32,25 @@ Jellyflow is a synchronous, renderer-agnostic Rust engine for **spatial graph ca
 
 [Host recipes](docs/best-practices.md#v020-host-recipes) · [Architecture decisions](docs/adr/0010-v020-unified-routing-trunks-placement-and-styling.md) · [Full changelog](CHANGELOG.md#0200---2026-12-26)
 
-## What's new in v0.19
+<details>
+<summary>Earlier releases (v0.19, v0.18.0)</summary>
+
+### What's new in v0.19
 
 - **Large-scene zero-alloc closure, projection lock guards & adapter hardening (`v0.19.2`)**: Eliminated >200-node driftsort allocations and bounded crossing work (`O(E^2 * S^2)` guard) with dyn-compatible early-exit `GraphSource::try_for_each_*`; separated host projections from fold compaction with pane/lock-rev write guards across `jellyflow-layout` and `jellyflow-mindmap`; added `GraphStore::for_profile` edge defaults; hardened guarded history & cross-document clipboard isolation; and fixed egui `KeyResolver` deadlock, multi-viewport IME teardown, GPUI `on_focus_out` child-editor focus, and full cross-adapter SVG/a11y parity.
 - **Tactile craft suite & reconnect metadata (`v0.19.1`)**: Hold `Space` to pan mid-gesture without losing drags, wires, marquees, or resizes; all active gestures reproject live during wheel/pinch/animated/programmatic camera moves; camera motion suppresses noisy idle hover by default while keeping continuous hover zero-alloc; `ResizeHandleItem`/`BendHandleItem`/`ReconnectKnobItem` share optical `hover_progress`; opt into `ZoomDetent::hundred_percent()`, `MotionProfile::with_overscroll_resistance`, `MarqueeSelectionMode::{Intersects, Contains, Directional}`, and inspect `WireDrop::reconnecting_edge` on empty-space drops.
-- **Focus hoist & projected-view orthogonality**: Entering, switching, or exiting `set_focus_root`, Undo/Redo, and compacted mindmap reveals now preserve projected positions, container rects, hulls, and derived routes; `FlowCanvas::set_focus_root(root, window, cx) -> bool` drops the bare `fit_after: bool` trap to match `CanvasEngine` and `EguiCanvas`.
-- **Hybrid `ProjectedNodesOnly` & unified coordinate-lock closure**: `LayoutCoordinatePolicy::ProjectedNodesOnly` protects projected trees and frames while letting unprojected freeform cards drag, nudge, resize, and auto-expand containers; `CanvasView::{can_drag_node, can_resize_node, locks_node_coordinates}` enforce zero-false-affordance dragging across core, `arrange`, and `jellyflow-mindmap`.
-- **Slim 3-export accessibility localization**: Collapsed 14 root a11y exports into `CanvasA11yElement<'a>`, single-method `CanvasA11yFormatter` (with closure partial-override fallback, `Rc`/`Arc` impls, and zero default allocation), and `default_a11y_label`, eliminating English placeholder leaks in `jellyflow-egui`.
+- **Focus hoist & projected-view orthogonality (`v0.19.0`)**: Entering, switching, or exiting `set_focus_root`, Undo/Redo, and compacted mindmap reveals preserve projected positions, container rects, hulls, and derived routes; `LayoutCoordinatePolicy::ProjectedNodesOnly` protects projected trees/frames alongside freeform cards; accessibility localization collapsed into `CanvasA11yElement<'a>`, `CanvasA11yFormatter`, and `default_a11y_label`.
 
 [Migration notes](docs/best-practices.md#migrating-from-v018-to-v019) · [Full changelog](CHANGELOG.md#0192---2026-12-25)
 
-## What's new in v0.18.0
+### What's new in v0.18.0
 
 - **Zero-allocation frame loop & orthogonal wake demand**: Reuse caller-owned `MountPlan`, `FramePlan`, and `StrokeWalkScratch` buffers via `begin_frame_into` / `finish_frame_measurements_into` / `finish_frame_into` (gated at 0 steady-state allocations across 27 workloads), drive repaints and settle timers from orthogonal `engine.wake_demand() -> CanvasWake`, advance animations read-only via `engine.tick(&source, dt)`, and fold turns with `CanvasEffects::merge` / `take_pending_effects()`.
-- **Shared render primitives & SWR raster caching**: `jellyflow::{paint, stroke, routing, grid}` lift edge ink (`resolve_edge_ink`), stroke preparation (`prepare_edge_stroke_into`), cusp-safe cubics, exact two-curve crossing cuts, canonical markers, ribbons (with variable-width ink & `PointerSample::pressure`), 2-phase `EdgeLabelPass`, overlays, and generic style configs into core, paired with zoom-frozen `SwrRasterCache` / `RasterSlot` / GPUI `CachedRasterSlot` (`is_raster_frozen()`).
-- **Read-only projected views & atomic apply helpers**: `LayoutCoordinatePolicy::ProjectedView` (`CanvasProfile::projected_mindmap()` / `projected_outline()`) isolates projected trees and outlines with pane-local scope-layered container rects and hulls inside `CanvasView`, backed by `StampedLayoutResult::try_apply_view_patch`, `apply_stamped_layout_to_engine`, and `apply_mindmap_plan_to_engine`.
-- **Tactile handle craft & customizable keymaps**: `ResizeHandleStyle::CornersWithEdgeHit` (default) decouples corner resize dots and invisible `±4 px` edge bands from progressive cardinal connect handles (`ConnectTriggerMode::ClickEmitOrDrag`, universal occluder/minimap/LOD/small-card culling), while engine-owned `KeymapOverrides` (`KeyChord::secondary`), `WireDropPlan`, `CustomDropRegion`, and adapter `with_key_resolver` unify host ergonomics across `gpui 0.3`, `gpui-kit 1.1`, and `egui 0.38`.
+- **Shared render primitives, projected views & tactile craft**: Core `jellyflow::{paint, stroke, routing, grid}` primitives, zoom-frozen `SwrRasterCache` / `RasterSlot` / `CachedRasterSlot`, `LayoutCoordinatePolicy::ProjectedView` with atomic stamped apply helpers, `ResizeHandleStyle::CornersWithEdgeHit`, progressive connect handles, and engine-owned `KeymapOverrides`.
 
 [Host recipes](docs/best-practices.md#v018-host-recipes) · [Migration notes](CHANGELOG.md#0180---2026-12-23) · [Architecture decisions](docs/adr/0009-v018-zero-alloc-render-primitives-and-tactile-craft.md)
+
+</details>
 
 ### [v0.16.0 release benchmarks](docs/adr/0007-v016-motion-perf-readability-remote-sync.md#measured-benchmark-impact)
 
@@ -155,7 +165,7 @@ Pan, zoom, and drag across eight clusters of cards. On a 5,000-node grid with 9,
 
 1. **`CanvasEngine::begin_frame_into`** populates a reused, frame-tokenized `MountPlan` for the visible nodes (with `begin_frame` as an allocating convenience wrapper).
 2. **Host native layout** lays out widgets and reports `NodeMeasurement` (or zero-copy `NodeMeasurementRef`) sizes and measured ports. Only resting `NodeLod::Full` passes update canonical sizes.
-3. **`CanvasEngine::finish_frame_measurements_into` / `finish_frame_into`** builds a reused `FramePlan` and synchronized `HitPlan` with 0 steady-state allocations; adapters lay out labels with `jellyflow::paint::EdgeLabelPass`, publish hits atomically via `publish_frame_hits_reusing`, render strokes/overlays through shared `jellyflow::{paint, stroke, routing, grid}` primitives, and drive repaints/timers from orthogonal `engine.wake_demand() -> CanvasWake`.
+3. **`CanvasEngine::finish_frame_measurements_into` / `finish_frame_into`** builds a reused `FramePlan` and synchronized `HitPlan` with 0 steady-state allocations; adapters resolve ink once per pane via `EdgeInkPlan<C>::resolve_frame_into`, place measured chrome, publish hits atomically via `publish_frame_hits_reusing`, render strokes/overlays through shared `jellyflow::{paint, stroke, routing, grid}` primitives (or hand off `FramePlan::detach()` to async/FFI renderers), and drive repaints/timers from orthogonal `engine.wake_demand() -> CanvasWake`.
 
 [Architecture overview](ARCHITECTURE.md) · [Architecture Decision Records](docs/adr/) · [**Integration & Best-Practices Guide**](docs/best-practices.md) (complete crate map, library-vs-host boundary, 8-paradigm recipes, `egui` & GPUI wiring, and anti-patterns)
 
@@ -165,9 +175,9 @@ The three headless crates enforce `#![forbid(unsafe_code)]`, carry zero UI depen
 
 | Crate | Responsibility | Defaults and options |
 | --- | --- | --- |
-| [`jellyflow`](crates/jellyflow) | Graph, atomic transactions, container folding, derived routes, `ToolMode::Custom`, label de-overlap, `GroupResize`, `SpacingGuide`, headless SVG export, LOD & springs | No default features. Enable `json` for persistence. |
-| [`jellyflow-layout`](crates/jellyflow-layout) | `LayoutAlgorithm::Tree`, `Radial`, `Timeline` (`TimelineGeometry`), `Matrix` & 2×2 Quadrant (`MatrixGeometry`), `Shoal 0.13.1` compound DAG, `to_derived_edge_routes`, `to_view_positions`, container fit & routing | `shoal` by default. Optional `dagre` and `force`. |
-| [`jellyflow-mindmap`](crates/jellyflow-mindmap) | Forest editing, `WrapSelection`, `LocalSlackFirst` reflow, ghost slots, fold compaction, `RevealReturnStack`, `BranchSummary` & `MindmapTheme` | No default features. Optional `shoal`. |
+| [`jellyflow`](crates/jellyflow) | Graph, atomic transactions, container folding, organic shared trunks, `EdgeInkPlan`, pure-math tapered outlines, `FramePlan::detach`, `TouchGestureTranslator`, obstacle-aware placement, headless SVG export, LOD & springs | No default features. Enable `json` for persistence. |
+| [`jellyflow-layout`](crates/jellyflow-layout) | `LayoutAlgorithm::Tree` (`root_rank_gap`), `Radial`, `Timeline` (`TimelineGeometry`), `Matrix` & 2×2 Quadrant (`MatrixGeometry`), `Shoal 0.13.1` compound DAG, per-axis `LayoutGeometry`, multi-slot edge labels, `to_derived_edge_routes`, container fit & routing | `shoal` by default. Optional `dagre` and `force`. |
+| [`jellyflow-mindmap`](crates/jellyflow-mindmap) | Forest editing, `apply_mindmap_command_to_engine`, `WrapSelection`, `LocalSlackFirst` reflow, `MindmapDensity`, ghost slots, `ContainerDropPlacement`, fold compaction, `RevealReturnStack`, `BranchSummary` & `MindmapTheme` | No default features. Optional `shoal`. |
 | [`jellyflow-gpui`](crates/jellyflow-gpui) | Official `gpui 0.3` adapter with `CanvasPaintLayer`, `AttachToEdge`, peek reveal, `with_min_hit_size` & custom `TextSelectionHost` | No default features. |
 | [`jellyflow-gpui-kit`](crates/jellyflow-gpui-kit) | `gpui-kit 1.1` adapter (mirrored canonically from `jellyflow-gpui/src/shared/`) with `SelectableText` and theme integration | `gpui-pre` by default (official `gpui 0.3`). Opt-in `gpui-fast` (`0.1.24`). |
 | [`jellyflow-egui`](crates/jellyflow-egui) | `egui 0.38` adapter for native desktop & WASM with full `CanvasPaintLayer`, `AttachToEdge`, peek reveal, `with_comfortable_hit_targets` & AccessKit parity | No default features. |

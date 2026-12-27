@@ -11,9 +11,11 @@ geometry that callers can turn into a batch of graph edits.
 | `Dagre` | `dagre` |
 | `Force` | `force` |
 
-## v0.18.0 projected views & stamped application
+## Projected views, stamped application & per-axis geometry
 
-Capture `LayoutGeometry::from_view` for the pane being solved and pass its engine to `layout_stamped` / `layout_stamped_with_scratch` or `route_edges_stamped`. For read-only projected views (`LayoutCoordinatePolicy::ProjectedView`, `CanvasProfile::projected_mindmap()` / `projected_outline()`), install solves directly with `StampedLayoutResult::try_apply_view_patch`—projected positions, pane-local `view_container_rect_overrides`, derived routes, and transient hulls stay scope-layered inside `CanvasView` without mutating persisted freeform coordinates. For persistent solves, call `apply_stamped_layout_to_engine` (`PreparedLayoutApply`, `LayoutApplyReport`, `RouteInstallationStatus`) to validate freshness, commit edits, install derived routes, and animate in one step.
+Capture `LayoutGeometry::from_view` (or `LayoutGeometry::sizes_from_view` / `sizes_only` for document-scoped edits that preserve single-axis canonical measurements alongside `NodeSizing::with_fallback`) for the pane being solved and pass its engine to `layout_stamped` / `layout_stamped_with_scratch` or `route_edges_stamped`. `LayoutGeometry` also carries JSON-safe multi-slot label measurements (`edge_label_slot_sizes` / `resolved_edge_label_size`), honors `Port::fallback_ratio` in Shoal, and pairs with `TreeOptions::root_rank_gap` and `LayoutApplyOptions::size_epsilon`.
+
+For read-only or hybrid projected views (`LayoutCoordinatePolicy::{ProjectedView, ProjectedNodesOnly}`, `CanvasProfile::projected_mindmap()` / `projected_outline()`), install solves directly with `StampedLayoutResult::try_apply_view_patch`—projected positions, pane-local `view_container_rect_overrides`, derived routes, and transient hulls stay scope-layered inside `CanvasView` without mutating persisted freeform coordinates. For persistent solves, call `apply_stamped_layout_to_engine` (`PreparedLayoutApply`, `LayoutApplyReport`, `RouteInstallationStatus`) to validate freshness, commit edits, install derived routes, and animate in one step.
 
 Reuse `LayoutScratch` for repeated solves. Keep solver corridors in `LayoutResult::to_derived_edge_routes` and install them with `CanvasEngine::set_derived_edge_routes`. The engine handles motion, live edge culling, side-anchor fan-out, and exact two-curve crossing gaps. For selection commands, use the core arrangement planners and `GraphStore::group_into_container`.
 
