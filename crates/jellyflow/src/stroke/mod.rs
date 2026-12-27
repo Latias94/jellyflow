@@ -12,8 +12,9 @@ use std::ops::Range;
 
 pub use crate::knockout::visible_segment_intervals_outside_rects_f64;
 use crate::{
-    EdgeInkInput, EdgeKind, EdgeMarkerKind, EdgePaintItem, EdgeStyle, MarkerMetrics, NodeEmphasis,
-    SharedTrunkPaintItem, SummaryBracketPaintItem, TrunkGroupKey, ViewPoint, ViewRect, ViewSize,
+    CanvasPoint, EdgeCrossingGap, EdgeInkInput, EdgeKind, EdgeMarkerKind, EdgePaintItem, EdgeStyle,
+    MarkerMetrics, NodeEmphasis, PathCommand, SharedTrunkPaintItem, SummaryBracketPaintItem,
+    TrunkGroupKey, ViewPoint, ViewRect, ViewSize, ViewportTransform,
 };
 pub use ribbon::{
     RibbonJoin, RibbonJoinGroup, RibbonScratch, RibbonSection, ribbon_outer_arc_steps,
@@ -21,9 +22,10 @@ pub use ribbon::{
     solve_ribbon_inner_joins_with_scratch, solve_ribbon_joins_with_fringe,
     solve_ribbon_joins_with_scratch, solve_ribbon_sections, solve_ribbon_sections_with_caps,
     solve_ribbon_sections_with_scratch, solve_ribbon_sections_with_stops, solve_strip_with_caps,
-    solve_strip_with_scratch,
+    solve_strip_with_scratch, tapered_stroke_outlines, walk_tapered_stroke_outlines_into,
 };
 
+const STROKE_TOLERANCE_PX: f32 = 0.1;
 pub const MAX_STROKE_WIDTH_PX: f32 = 256.0;
 /// Maximum halo width expressed as **total extra stroke diameter** in logical pixels
 /// (half is added to each side via [`halo_per_side_spread_px`]).
@@ -822,6 +824,27 @@ pub fn halo_fade_boundaries(span: &Range<f64>) -> Range<f64> {
     let feather = (span.end - span.start) * 0.225;
     span.start + feather..span.end - feather
 }
+
+/// For soft crossings, narrow each cut to its clear center and retain the original
+/// spans for [crossing_coverage]. Hard crossings leave the cuts unchanged.
+pub fn prepare_crossing_fades_into(
+    soft: bool,
+    cuts: &mut [Range<f64>],
+    fades: &mut Vec<Range<f64>>,
+    stops: &mut Vec<f64>,
+) {
+    fades.clear();
+    stops.clear();
+    if soft {
+        for cut in cuts {
+            let fade = cut.clone();
+            *cut = halo_fade_boundaries(&fade);
+            stops.extend([fade.start, cut.start, cut.end, fade.end]);
+            fades.push(fade);
+        }
+    }
+}
+
 pub fn crossing_coverage(fades: &[Range<f64>], d: f64) -> f32 {
     let i = fades.partition_point(|span| span.end <= d);
     let Some(span) = fades.get(i).filter(|s| d > s.start) else {
@@ -879,6 +902,97 @@ pub fn resolve_path_crossing_gaps_into(
         prev.end = prev.end.max(next.end);
         true
     });
+}
+
+/// Replace interior crossing gaps with raised cubics in canvas space. On failure
+/// or when no bridge is needed, leave `out` empty and return `false` so the caller
+/// can reuse the original commands.
+pub fn build_bridge_path_into(
+    commands: &[PathCommand],
+    viewport: ViewportTransform,
+    crossing_gaps: &[EdgeCrossingGap],
+    walk: &mut StrokeWalkScratch,
+    out: &mut Vec<PathCommand>,
+) -> bool {
+    out.clear();
+    let Some(total) =
+        flatten_edge_path_to_screen_into(commands, viewport, STROKE_TOLERANCE_PX, walk)
+    else {
+        return false;
+    };
+    resolve_path_crossing_gaps_into(&walk.subpath_starts, total, crossing_gaps, &mut walk.gaps);
+    if append_bridges(walk, viewport, total, out).is_none() {
+        out.clear();
+    }
+    !out.is_empty()
+}
+
+fn append_bridges(
+    walk: &StrokeWalkScratch,
+    viewport: ViewportTransform,
+    total: f64,
+    out: &mut Vec<PathCommand>,
+) -> Option<()> {
+    let mut cuts = walk
+        .gaps
+        .iter()
+        .filter(|gap| gap.start > 0.0 && gap.end < total)
+        .peekable();
+    cuts.peek()?;
+
+    let mut moves = walk.subpath_starts.iter().peekable();
+    let mut base = 0.0;
+    let mut start: Option<CanvasPoint> = None;
+    for (index, &segment @ (a, b, len)) in walk.screen_segments.iter().enumerate() {
+        if index == 0 || moves.next_if(|m| m.0 == index).is_some() {
+            if start.take().is_some() {
+                cuts.next();
+            }
+            out.push(PathCommand::MoveTo(a.to_canvas_point(viewport)?));
+        }
+        let end = base + len;
+        while let Some(gap) = cuts.peek() {
+            let d = if start.is_some() { gap.end } else { gap.start };
+            // At a MoveTo, finish the old arm's cut but defer the new arm's start.
+            if d > end
+                || (d == end && start.is_none() && moves.peek().is_some_and(|m| m.0 == index + 1))
+            {
+                break;
+            }
+            let p = sample(segment, base, (d - base).clamp(0.0, len))
+                .point
+                .to_canvas_point(viewport)?;
+            if let Some(first) = start.take() {
+                let (dx, dy) = (p.x - first.x, p.y - first.y);
+                let sign = if dx < 0.0 || (dx == 0.0 && dy < 0.0) {
+                    -1.0
+                } else {
+                    1.0
+                };
+                let raise = |q: CanvasPoint| {
+                    CanvasPoint::new(q.x + sign * dy * 0.66, q.y - sign * dx * 0.66)
+                };
+                let (control1, control2) = (raise(first), raise(p));
+                if !control1.is_finite() || !control2.is_finite() {
+                    return None;
+                }
+                out.push(PathCommand::CubicTo {
+                    control1,
+                    control2,
+                    to: p,
+                });
+                cuts.next();
+            } else {
+                out.push(PathCommand::LineTo(p));
+                start = Some(p);
+            }
+        }
+        if start.is_none() {
+            out.push(PathCommand::LineTo(b.to_canvas_point(viewport)?));
+        }
+        base = end;
+    }
+    Some(())
 }
 
 /// Walk stroke runs with sorted, merged arc gaps from [`resolve_crossing_arc_gaps`].

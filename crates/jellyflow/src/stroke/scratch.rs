@@ -1,4 +1,4 @@
-use super::{Segment, StrokeCap, StrokeSample, visit_intervals};
+use super::{STROKE_TOLERANCE_PX, Segment, StrokeCap, StrokeSample, visit_intervals};
 use crate::{
     EdgeFlattenOptions, EdgePathSegment, PathCommand, ViewPoint, ViewRect, ViewportTransform,
 };
@@ -65,6 +65,14 @@ impl EdgeStrokePrepareOptions {
     pub const fn with_simplified_lod(mut self, simplified_lod: bool) -> Self {
         self.simplified_lod = simplified_lod;
         self
+    }
+
+    fn tolerance_px(&self) -> f32 {
+        if self.simplified_lod {
+            2.0
+        } else {
+            STROKE_TOLERANCE_PX
+        }
     }
 
     #[must_use]
@@ -235,8 +243,8 @@ pub fn prepare_edge_stroke_into(
     if !options.source_backoff_px.is_finite() || !options.target_backoff_px.is_finite() {
         return None;
     }
-    let tol_px = if options.simplified_lod { 2.0 } else { 0.1 };
-    let total_length_px = flatten_edge_path_to_screen_into(commands, viewport, tol_px, scratch)?;
+    let total_length_px =
+        flatten_edge_path_to_screen_into(commands, viewport, options.tolerance_px(), scratch)?;
     finalize_prepared_edge_stroke(
         commands,
         viewport,
@@ -385,8 +393,12 @@ impl crate::FramePlan {
                     &mut scratch.subpath_starts,
                 )?
             } else if !commands.is_empty() {
-                let tol_px = if options.simplified_lod { 2.0 } else { 0.1 };
-                flatten_edge_path_to_screen_into(commands, self.viewport, tol_px, scratch)?
+                flatten_edge_path_to_screen_into(
+                    commands,
+                    self.viewport,
+                    options.tolerance_px(),
+                    scratch,
+                )?
             } else {
                 return None;
             };

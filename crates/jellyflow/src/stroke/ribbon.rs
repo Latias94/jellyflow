@@ -1,7 +1,10 @@
 //! Variable-width ribbons with shared inner anchors and round outer fans.
 
-use super::{StrokeCap, StrokeSample};
-use crate::ViewPoint;
+use super::{
+    MAX_STROKE_WIDTH_PX, STROKE_TOLERANCE_PX, StrokeCap, StrokeSample, StrokeWalkScratch,
+    flatten_edge_path_to_screen_into,
+};
+use crate::{PathCommand, ViewPoint, ViewportTransform};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -712,6 +715,101 @@ pub fn ribbon_outline_polygon_into(sections: &[RibbonSection], outline: &mut Vec
     tip(first, first.right, outline);
     outline.push(first.left);
     outline.dedup();
+}
+
+/// Emit closed screen-space outlines with widths in logical pixels. The taper
+/// follows cumulative arc length across all arms, with independent caps at each
+/// move. Returns whether any outline was emitted. Reuse all three buffers across calls.
+#[allow(clippy::too_many_arguments)]
+pub fn walk_tapered_stroke_outlines_into(
+    commands: &[PathCommand],
+    viewport: ViewportTransform,
+    start_width: f32,
+    end_width: f32,
+    cap: StrokeCap,
+    walk: &mut StrokeWalkScratch,
+    ribbon: &mut RibbonScratch,
+    outline: &mut Vec<ViewPoint>,
+    mut emit: impl FnMut(&[ViewPoint]),
+) -> bool {
+    outline.clear();
+    if !viewport.is_valid()
+        || [start_width, end_width]
+            .iter()
+            .any(|&w| !w.is_finite() || w <= 0.0)
+    {
+        return false;
+    }
+    let Some(total) =
+        flatten_edge_path_to_screen_into(commands, viewport, STROKE_TOLERANCE_PX, walk)
+    else {
+        return false;
+    };
+    if total <= 0.0 {
+        return false;
+    }
+    let start_w = start_width.min(MAX_STROKE_WIDTH_PX);
+    let end_w = end_width.min(MAX_STROKE_WIDTH_PX);
+    let mut emitted = false;
+    let mut first = 0;
+    let mut distance_px = 0.0;
+    for last in walk
+        .subpath_starts
+        .iter()
+        .map(|m| m.0)
+        .chain([walk.screen_segments.len()])
+    {
+        let segments = &walk.screen_segments[first..last];
+        first = last;
+        if segments.is_empty() {
+            continue;
+        }
+        walk.run.clear();
+        walk.run.push(StrokeSample {
+            point: segments[0].0,
+            distance_px,
+        });
+        for &(_, point, length) in segments {
+            distance_px += length;
+            walk.run.push(StrokeSample { point, distance_px });
+        }
+        solve_ribbon_sections_with_caps(
+            &walk.run,
+            [cap; 2],
+            |d| 0.5 * (start_w + (end_w - start_w) * (d / total) as f32),
+            |sections| {
+                ribbon_outline_polygon_into(sections, outline);
+                if !outline.is_empty() {
+                    emitted = true;
+                    emit(outline);
+                }
+            },
+            ribbon,
+        );
+    }
+    emitted
+}
+
+/// Collect round-capped tapered outlines at unit zoom and zero pan.
+#[must_use]
+pub fn tapered_stroke_outlines(
+    commands: &[PathCommand],
+    start_width: f32,
+    end_width: f32,
+) -> Vec<Vec<ViewPoint>> {
+    let mut outlines = Vec::new();
+    walk_tapered_stroke_outlines_into(
+        commands,
+        ViewportTransform::default(),
+        start_width,
+        end_width,
+        StrokeCap::Round,
+        &mut StrokeWalkScratch::default(),
+        &mut RibbonScratch::default(),
+        &mut Vec::new(),
+        |outline| outlines.push(outline.to_vec()),
+    );
+    outlines
 }
 
 #[cfg(test)]
