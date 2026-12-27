@@ -1,7 +1,5 @@
 use crate::{CanvasPart, HitTarget, PointerSample};
 
-const DOUBLE_CLICK_SECS: f64 = 0.5;
-
 #[derive(Debug, Clone, Copy)]
 struct Click {
     target: HitTarget,
@@ -38,6 +36,7 @@ impl ClickTracker {
         part: CanvasPart,
         sample: PointerSample,
         threshold: f32,
+        gestures: &crate::GestureSettings,
     ) {
         let threshold = if threshold.is_finite() && threshold > 0.0 {
             threshold
@@ -63,9 +62,9 @@ impl ClickTracker {
                 specific(last.part) == specific(click.part)
             };
             let elapsed = sample.timestamp_secs - last.sample.timestamp_secs;
-            (last.matches(second, 6.0)
+            (last.matches(second, gestures.double_click_slop_px)
                 && (edge_to_bend || same_specific_part)
-                && ((0.0..=DOUBLE_CLICK_SECS).contains(&elapsed)
+                && ((0.0..=gestures.double_click_timeout_secs).contains(&elapsed)
                     || (!elapsed.is_finite() && sample.click_count == 2)))
             .then_some((last.target, last.part))
         });

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{EdgeRoute, FloatingStrategy, HandlePosition};
+use crate::CanvasRect;
 
 /// Preferred horizontal wing for bilateral mindmap branches.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -102,7 +103,10 @@ pub enum BranchAttachment {
     SideCenter,
     BottomUnderline {
         min_depth: u16,
+        #[serde(default)]
         inset_px: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        baseline_ratio: Option<f32>,
     },
     Floating(FloatingStrategy),
 }
@@ -119,12 +123,60 @@ impl BranchAttachment {
         Self::BottomUnderline {
             min_depth,
             inset_px: 0.0,
+            baseline_ratio: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn bottom_underline_ratio(min_depth: u16, baseline_ratio: f32) -> Self {
+        Self::bottom_underline(min_depth).with_baseline_ratio(baseline_ratio)
+    }
+
+    #[must_use]
+    pub const fn with_inset_px(mut self, inset_px: f32) -> Self {
+        if let Self::BottomUnderline {
+            inset_px: value, ..
+        } = &mut self
+        {
+            *value = inset_px;
+        }
+        self
+    }
+
+    #[must_use]
+    pub const fn with_baseline_ratio(mut self, ratio: f32) -> Self {
+        if let Self::BottomUnderline { baseline_ratio, .. } = &mut self {
+            *baseline_ratio = Some(ratio);
+        }
+        self
+    }
+
+    /// Canvas-space underline baseline shared by branches, rails and summary brackets.
+    #[must_use]
+    pub fn underline_y(self, rect: CanvasRect) -> f32 {
+        match self {
+            Self::BottomUnderline {
+                inset_px,
+                baseline_ratio,
+                ..
+            } => (rect.top() + rect.size.height * baseline_ratio.unwrap_or(1.0).clamp(0.0, 1.0)
+                - inset_px.max(0.0))
+            .clamp(rect.top(), rect.bottom()),
+            _ => rect.bottom(),
         }
     }
 
     pub fn is_valid(self) -> bool {
         match self {
-            Self::BottomUnderline { inset_px, .. } => inset_px.is_finite() && inset_px >= 0.0,
+            Self::BottomUnderline {
+                inset_px,
+                baseline_ratio,
+                ..
+            } => {
+                inset_px.is_finite()
+                    && inset_px >= 0.0
+                    && baseline_ratio.is_none_or(|r| r.is_finite() && (0.0..=1.0).contains(&r))
+            }
             _ => true,
         }
     }

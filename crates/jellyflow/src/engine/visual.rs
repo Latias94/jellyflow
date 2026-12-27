@@ -754,7 +754,7 @@ impl CanvasEngine {
         } in &self.exiting.nodes
         {
             if let Some(canvas_rect) = self.live_node_rect(id) {
-                let (branch_depth, root_branch) = self.view.branch_metadata(id);
+                let (branch_depth, root_branch) = self.view.branch_metadata(id).unwrap_or_default();
                 out.push(Ghost::Node(ExitingNodeItem {
                     id,
                     reason,
@@ -841,6 +841,7 @@ impl CanvasEngine {
                         owned
                     };
                     before.0.push(Ghost::Edge(ExitingEdgeItem {
+                        trunk_group: edge.group,
                         lod_opacity: edge.lod_opacity,
                         proxied: edge.proxied,
                         hide_markers: edge.hide_markers,

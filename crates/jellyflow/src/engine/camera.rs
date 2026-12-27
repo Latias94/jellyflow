@@ -12,6 +12,16 @@ use crate::{
 
 use super::CanvasEngine;
 
+/// Which node geometry a content fit should include during motion.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum FitGeometry {
+    /// Include current drag, resize and animation previews.
+    #[default]
+    Presented,
+    /// Use the synchronized layout destinations, including pane projections.
+    Resting,
+}
+
 use crate::{PlacementScratch, geometry::contains_rect};
 
 /// Count clipped pixels, ignoring subpixel round-off from the camera round trip.
@@ -1510,10 +1520,31 @@ impl CanvasEngine {
         padding_px: f32,
         transition: Option<ViewportTransition>,
     ) -> bool {
+        self.fit_content_avoiding_panel_with_geometry(
+            source,
+            viewport_size,
+            panel,
+            padding_px,
+            transition,
+            FitGeometry::Presented,
+        )
+    }
+
+    /// Fit either current presentation or resting layout beside an optional panel.
+    pub fn fit_content_avoiding_panel_with_geometry<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        viewport_size: ViewSize,
+        panel: Option<ViewRect>,
+        padding_px: f32,
+        transition: Option<ViewportTransition>,
+        geometry: FitGeometry,
+    ) -> bool {
         self.sync(source);
-        self.content_bounds(source).is_some_and(|bounds| {
-            self.fit_bounds_avoiding_panel(bounds, viewport_size, panel, padding_px, transition)
-        })
+        self.content_bounds_for(source, geometry)
+            .is_some_and(|bounds| {
+                self.fit_bounds_avoiding_panel(bounds, viewport_size, panel, padding_px, transition)
+            })
     }
 
     /// Explicit insets include any desired padding and override the profile for this move.
@@ -2213,7 +2244,16 @@ impl CanvasEngine {
     /// Returns the bounds of visible content, including current gesture geometry.
     #[must_use]
     pub fn content_bounds<S: GraphSource + ?Sized>(&self, source: &S) -> Option<CanvasRect> {
-        if !self.has_live_gesture_geometry() {
+        self.content_bounds_for(source, FitGeometry::Presented)
+    }
+
+    #[must_use]
+    pub fn content_bounds_for<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        geometry: FitGeometry,
+    ) -> Option<CanvasRect> {
+        if geometry == FitGeometry::Resting || !self.has_live_gesture_geometry() {
             return self.view.content_bounds(source, false);
         }
         let mut bounds = self.extra_content_bounds();

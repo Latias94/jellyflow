@@ -144,6 +144,7 @@ fn shift_intersects_both_ranges_minima_and_all_extent_edges() {
         let mut g: Graph = Graph::new();
         let bounds = CanvasRect::new(p(270., 210.), CanvasSize::new(240., 110.));
         let mut node = card(300., 220.).with_sizing(NodeSizing {
+            fallback: None,
             width: AxisSize::range(Some(90.), Some(220.)),
             height: AxisSize::range(Some(40.), Some(limit)),
         });
@@ -210,6 +211,7 @@ fn shift_group_uses_one_scale_for_every_member_and_handle() {
                     CanvasSize::new(460., 300.),
                 )))
                 .with_sizing(NodeSizing {
+                    fallback: None,
                     width: AxisSize::range(None, Some(144.)),
                     height: AxisSize::fixed(80.),
                 }),
@@ -607,6 +609,7 @@ fn horizontal_resize_preserves_untouched_sizing_and_fractional_height() {
         for height in [AxisSize::Auto, AxisSize::range(Some(50.), Some(100.))] {
             let mut graph: Graph = Graph::new();
             let id = graph.add_node(card(300., 100.).with_sizing(NodeSizing {
+                fallback: None,
                 width: AxisSize::fixed(160.),
                 height,
             }));
@@ -853,6 +856,7 @@ fn dragging_a_settled_card_takes_over_a_selected_peers_drop_offset() {
 fn vertical_resize_keeps_auto_width_across_remote_geometry_rebase() {
     let mut graph: Graph = Graph::new();
     let id = graph.add_node(card(100., 200.).with_sizing(NodeSizing {
+        fallback: None,
         width: AxisSize::Auto,
         height: AxisSize::fixed(100.),
     }));

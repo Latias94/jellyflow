@@ -175,8 +175,8 @@ impl CanvasView {
                                 super::geometry::rect_at(
                                     old.pos,
                                     old.origin,
-                                    node.sizing.resolve(
-                                        old.resolved_measurement(self.default_node_size),
+                                    node.sizing.resolve_axes(
+                                        old.axis_measurements(),
                                         self.default_node_size,
                                     ),
                                 )
@@ -623,10 +623,9 @@ impl CanvasView {
             existing.canonical_size = None;
         }
 
-        let expected_size = node.sizing.resolve(
-            existing.resolved_measurement(self.default_node_size),
-            self.default_node_size,
-        );
+        let expected_size = node
+            .sizing
+            .resolve_axes(existing.axis_measurements(), self.default_node_size);
         let mut rect = super::geometry::rect_at(pos, normalized_origin(node.origin), expected_size);
         if !rect.is_positive_finite() {
             existing.canonical_size = None;

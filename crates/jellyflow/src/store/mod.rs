@@ -127,6 +127,7 @@ pub struct PortFacts<'a> {
     pub direction: PortDirection,
     pub capacity: PortCapacity,
     pub side: Option<HandlePosition>,
+    pub fallback_ratio: Option<f32>,
 }
 
 /// Read-only projection of one edge.

@@ -106,6 +106,7 @@ impl<'a> PortFacts<'a> {
             direction,
             capacity: PortCapacity::default_for_direction(direction),
             side: None,
+            fallback_ratio: None,
         }
     }
 
@@ -207,6 +208,7 @@ pub(super) fn port_to_facts<P>(port: &Port<P>) -> PortFacts<'_> {
         direction: port.direction,
         capacity: port.capacity,
         side: port.side,
+        fallback_ratio: port.fallback_ratio,
     }
 }
 
@@ -315,6 +317,18 @@ impl<N, E, P> GraphSource for Graph<N, E, P> {
     }
 }
 
+impl<N, E, P> GraphStore<N, E, P> {
+    /// Visit only the indexed ports belonging to this node, in port ID order.
+    pub fn node_ports(&self, node: NodeId) -> impl Iterator<Item = &Port<P>> {
+        self.index
+            .node_ports
+            .get(&node)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.graph.ports.get(id))
+    }
+}
+
 impl<N, E, P> GraphSource for GraphStore<N, E, P> {
     fn index_capabilities(&self) -> GraphIndexCapabilities {
         GraphIndexCapabilities::ALL
@@ -387,12 +401,8 @@ impl<N, E, P> GraphSource for GraphStore<N, E, P> {
     }
 
     fn for_each_node_port(&self, node: NodeId, f: &mut dyn FnMut(PortFacts<'_>)) {
-        if let Some(ports) = self.index.node_ports.get(&node) {
-            for port_id in ports {
-                if let Some(port) = self.graph.ports.get(port_id) {
-                    f(port_to_facts(port));
-                }
-            }
+        for port in self.node_ports(node) {
+            f(port_to_facts(port));
         }
     }
 

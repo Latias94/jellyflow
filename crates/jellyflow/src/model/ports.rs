@@ -72,6 +72,9 @@ pub struct Port<P = ()> {
     pub capacity: PortCapacity,
     #[serde(default)]
     pub side: Option<HandlePosition>,
+    /// Fraction along the side, from top or left, until a handle is measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_ratio: Option<f32>,
     /// Application-owned port metadata (type tags, default value, UI hints).
     pub data: P,
 }
@@ -98,6 +101,7 @@ impl<P> Port<P> {
             direction,
             capacity: PortCapacity::default_for_direction(direction),
             side: None,
+            fallback_ratio: None,
             data,
         }
     }
@@ -118,6 +122,17 @@ impl<P> Port<P> {
     pub const fn with_side(mut self, side: HandlePosition) -> Self {
         self.side = Some(side);
         self
+    }
+
+    #[must_use]
+    pub const fn with_fallback_ratio(mut self, ratio: f32) -> Self {
+        self.fallback_ratio = Some(ratio);
+        self
+    }
+
+    pub(crate) fn valid_fallback_ratio(&self) -> bool {
+        self.fallback_ratio
+            .is_none_or(|r| r.is_finite() && (0.0..=1.0).contains(&r))
     }
 
     #[must_use]

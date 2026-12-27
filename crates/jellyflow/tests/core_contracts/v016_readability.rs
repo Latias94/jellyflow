@@ -497,6 +497,7 @@ fn bottom_underline_crossing_uses_the_full_painted_length() {
     scene.structural_connectors = StructuralConnectorMode::derived_with_attachment(
         EdgeRoute::Straight,
         BranchAttachment::BottomUnderline {
+            baseline_ratio: None,
             min_depth: 0,
             inset_px: 0.,
         },

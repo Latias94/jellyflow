@@ -49,8 +49,8 @@ pub use animation::{
 pub use edit_session::{EditPhase, EditReconcile, EditSession};
 pub use engine::{
     CanvasDiagnostics, CanvasEngine, CanvasWake, DebugOverlayLayers, DebugOverlayOptions,
-    FinishFrameStatus, FrameProtocolCounters, FrameProtocolStatus, NeedsTickBreakdown, PaneId,
-    PublishHitsOutcome, ViewStateMismatch, ViewportTimerAction,
+    FinishFrameStatus, FitGeometry, FrameProtocolCounters, FrameProtocolStatus, NeedsTickBreakdown,
+    PaneId, PublishHitsOutcome, ViewStateMismatch, ViewportTimerAction,
 };
 pub use export::{
     SvgEdgeStyle, SvgExportCallbacks, SvgExportOptions, SvgExportScope, SvgNodeOverride,
@@ -80,7 +80,7 @@ pub use input::{
 pub use input_helpers::{
     ClipboardOwnershipTracker, ClipboardPasteDecision, ClipboardShortcutAction,
     GraphClipboardOwnership, ImeState, NativeClipboardObservation, NativeClipboardState,
-    PasteGestureScope, resolve_clipboard_shortcut,
+    PasteGestureScope, TouchGestureTranslator, TouchId, TouchPhase, resolve_clipboard_shortcut,
 };
 pub use interaction::ExternalDragSession;
 pub use interaction::{
@@ -211,9 +211,9 @@ pub use stroke::{
 };
 pub use swr_cache::{RasterRequest, RasterSlot, SwrLookup, SwrRasterCache, SwrRequest};
 pub use view::{
-    CachedEdgeRoute, CachedStructuralRoute, CanvasView, DerivedEdgeRoute, EmphasisMode,
-    MeasuredPort, MeasurementKind, NodeEmphasis, OutlineOptions, OutlineRow, PortGeometry,
-    Selection, SelectionMode, SubgraphReach, SyncKind, ViewRevisions, ViewState,
+    CachedEdgeRoute, CachedStructuralRoute, CanvasView, DerivedEdgeRoute, EdgePaintOrderItem,
+    EmphasisMode, MeasuredPort, MeasurementKind, NodeEmphasis, OutlineOptions, OutlineRow,
+    PortGeometry, Selection, SelectionMode, SubgraphReach, SyncKind, ViewRevisions, ViewState,
 };
 pub use viewport::{
     CameraCurve, DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, FocusOptions, PanInertia,

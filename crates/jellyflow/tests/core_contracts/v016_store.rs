@@ -910,6 +910,7 @@ fn match_size_respects_range_and_keeps_nonzero_origin_anchored() {
             .with_origin((0.5, 0.25))
             .with_resizable(true)
             .with_sizing(NodeSizing {
+                fallback: None,
                 width: AxisSize::range(Some(100.), Some(160.)),
                 height: AxisSize::fixed(80.),
             }),

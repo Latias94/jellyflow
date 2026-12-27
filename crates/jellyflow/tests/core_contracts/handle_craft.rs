@@ -430,6 +430,7 @@ fn centered_resize_clamps_extents_and_ranges_for_single_and_group() {
         let a = g.add_node(
             card(100., 100.)
                 .with_sizing(NodeSizing {
+                    fallback: None,
                     width: AxisSize::range(Some(80.), Some(135.)),
                     height: AxisSize::fixed(80.),
                 })

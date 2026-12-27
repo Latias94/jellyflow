@@ -237,6 +237,7 @@ fn fork_underline_and_summary() {
             profile.scene.structural_connectors = StructuralConnectorMode::derived_with_attachment(
                 EdgeRoute::Straight,
                 BranchAttachment::BottomUnderline {
+                    baseline_ratio: None,
                     min_depth: 0,
                     inset_px: 0.,
                 },

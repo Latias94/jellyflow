@@ -1,6 +1,7 @@
 //! Canvas interaction, scene, camera, and command orchestration.
 
 mod camera;
+pub use camera::FitGeometry;
 mod clicks;
 mod commands;
 mod dispatch;
@@ -653,6 +654,25 @@ impl CanvasEngine {
     #[must_use]
     pub const fn view(&self) -> &CanvasView {
         &self.view
+    }
+
+    #[must_use]
+    pub const fn default_node_size(&self) -> CanvasSize {
+        self.view.default_node_size()
+    }
+
+    pub fn set_default_node_size<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        size: CanvasSize,
+    ) -> bool {
+        let before = self.view.scene_rev();
+        if !self.view.set_default_node_size(size) {
+            return false;
+        }
+        self.measurements_invalidated(before);
+        self.sync(source);
+        true
     }
 
     #[must_use]
@@ -2985,6 +3005,7 @@ impl CanvasEngine {
     ) -> LayoutSnapshot {
         if self.document != Some(source.document_key()) {
             let mut view = CanvasView::new();
+            view.set_default_node_size(self.default_node_size());
             view.set_collapsed_container_sizing(self.profile().scene.collapsed_container_sizing);
             view.sync_graph(source);
             return LayoutAnimator::default().capture_snapshot(source, Some(&view));

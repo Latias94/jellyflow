@@ -138,6 +138,7 @@ fn underline_brace_uses_the_bottom_corner_and_culls_offscreen_paths() {
     view.set_structural_connectors(StructuralConnectorMode::derived_with_attachment(
         EdgeRoute::fork_spine(),
         BranchAttachment::BottomUnderline {
+            baseline_ratio: None,
             min_depth: 1,
             inset_px: 3.,
         },
@@ -196,6 +197,7 @@ fn coincident_forks_keep_both_parents_and_underlines_have_finite_hit_exclusion()
     view.set_structural_connectors(StructuralConnectorMode::derived_with_attachment(
         EdgeRoute::Straight,
         BranchAttachment::BottomUnderline {
+            baseline_ratio: None,
             min_depth: 0,
             inset_px: 0.,
         },

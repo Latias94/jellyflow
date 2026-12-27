@@ -157,6 +157,7 @@ pub(super) fn compute_resized_sizing(
         } else {
             initial.height
         },
+        ..initial
     }
 }
 

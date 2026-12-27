@@ -14,7 +14,24 @@ use crate::routing::{
 use crate::store::{EdgeFacts, GraphSource};
 
 use super::derived_routes::{RouteEndpoints, relative_port_offset};
-use super::{CachedEdgeRoute, CanvasView, EdgeRouteFingerprint};
+use super::{CachedEdgeRoute, CanvasView, EdgeRouteFingerprint, PortFallback};
+
+impl PortFallback {
+    fn resolve_endpoint(
+        self,
+        rect: CanvasRect,
+        anchor: EdgeAnchor,
+        other: CanvasRect,
+        measured: Option<super::PortGeometry>,
+    ) -> Option<crate::EdgeEndpointPosition> {
+        if anchor.port_id().is_some() {
+            return measured
+                .map(|port| port.anchor)
+                .or_else(|| self.anchor(rect));
+        }
+        resolve_anchor_position(rect, anchor, other, None, self.side)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct ParallelAnchor {
@@ -445,16 +462,11 @@ impl CanvasView {
                     let dst_anchor = effective_route_anchor(dst, fp.target, fp.target_anchor);
                     let port = dst_anchor
                         .port_id()
-                        .and_then(|id| self.port_geometry_for_rect(id, dst, other))
-                        .map(|p| p.anchor);
+                        .and_then(|id| self.port_geometry_for_rect(id, dst, other));
                     if let Some(start) = crate::handle_anchor_position(bounds, None, side)
-                        && let Some(end) = resolve_anchor_position(
-                            other,
-                            dst_anchor,
-                            bounds,
-                            port,
-                            fp.dst_port_side.unwrap_or(HandlePosition::Left),
-                        )
+                        && let Some(end) = fp
+                            .dst_port
+                            .resolve_endpoint(other, dst_anchor, bounds, port)
                         && matches!(
                             authored_route(route, false, [anchor, dst_anchor], start, end),
                             EdgeRoute::ForkSpine { .. } | EdgeRoute::OrganicTrunk { .. }
@@ -819,29 +831,13 @@ impl CanvasView {
             .port_id()
             .and_then(|pid| self.port_geometry_for_rect(pid, eff_dst, dst_rect));
 
-        let src_fallback = src_anchor_spec
-            .port_id()
-            .and_then(|pid| source.port(pid))
-            .map_or(HandlePosition::Right, |p| p.resolved_side());
-        let dst_fallback = dst_anchor_spec
-            .port_id()
-            .and_then(|pid| source.port(pid))
-            .map_or(HandlePosition::Left, |p| p.resolved_side());
+        let src_fallback = PortFallback::for_anchor(source, src_anchor_spec, HandlePosition::Right);
+        let dst_fallback = PortFallback::for_anchor(source, dst_anchor_spec, HandlePosition::Left);
 
-        let mut src_ep = resolve_anchor_position(
-            src_rect,
-            src_anchor_spec,
-            dst_rect,
-            src_port.map(|port| port.anchor),
-            src_fallback,
-        )?;
-        let mut dst_ep = resolve_anchor_position(
-            dst_rect,
-            dst_anchor_spec,
-            src_rect,
-            dst_port.map(|port| port.anchor),
-            dst_fallback,
-        )?;
+        let mut src_ep =
+            src_fallback.resolve_endpoint(src_rect, src_anchor_spec, dst_rect, src_port)?;
+        let mut dst_ep =
+            dst_fallback.resolve_endpoint(dst_rect, dst_anchor_spec, src_rect, dst_port)?;
 
         let mut route = route_override.unwrap_or(edge.route);
         let translation = shared_edge_translation(edge, delta_for_node);
@@ -1243,18 +1239,8 @@ impl CanvasView {
                     dst_rect,
                     src_anchor,
                     dst_anchor,
-                    src_port_offset: offset(
-                        src_anchor,
-                        src,
-                        src_rect,
-                        fp.src_port_side.unwrap_or(HandlePosition::Right),
-                    ),
-                    dst_port_offset: offset(
-                        dst_anchor,
-                        dst,
-                        dst_rect,
-                        fp.dst_port_side.unwrap_or(HandlePosition::Left),
-                    ),
+                    src_port_offset: offset(src_anchor, src, src_rect, fp.src_port),
+                    dst_port_offset: offset(dst_anchor, dst, dst_rect, fp.dst_port),
                     route: fp.route,
                 },
                 !fp.waypoints.is_empty() || fp.route.center().is_some(),
@@ -1658,12 +1644,6 @@ impl CanvasView {
         edge: &EdgeFacts<'_>,
     ) -> EdgeRouteFingerprint {
         let endpoints = self.resolve_effective_edge_endpoints(edge);
-        let port_side = |anchor: EdgeAnchor| {
-            anchor
-                .port_id()
-                .and_then(|id| source.port(id))
-                .map(|port| port.resolved_side())
-        };
         EdgeRouteFingerprint {
             kind: edge.kind,
             source: edge.source,
@@ -1680,8 +1660,8 @@ impl CanvasView {
             interaction_width: edge.interaction_width,
             hidden: endpoints.is_none(),
             document_hidden: edge.hidden,
-            src_port_side: port_side(edge.source_anchor),
-            dst_port_side: port_side(edge.target_anchor),
+            src_port: PortFallback::for_anchor(source, edge.source_anchor, HandlePosition::Right),
+            dst_port: PortFallback::for_anchor(source, edge.target_anchor, HandlePosition::Left),
         }
     }
 

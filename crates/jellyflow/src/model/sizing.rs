@@ -90,6 +90,9 @@ pub struct NodeSizing {
     pub width: AxisSize,
     #[serde(default)]
     pub height: AxisSize,
+    /// Estimate for axes awaiting a canonical measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<CanvasSize>,
 }
 
 impl NodeSizing {
@@ -103,6 +106,7 @@ impl NodeSizing {
         Self {
             width: AxisSize::Auto,
             height: AxisSize::Auto,
+            fallback: None,
         }
     }
 
@@ -111,6 +115,7 @@ impl NodeSizing {
         Self {
             width: AxisSize::Fixed { value: width },
             height: AxisSize::Fixed { value: height },
+            fallback: None,
         }
     }
 
@@ -125,6 +130,7 @@ impl NodeSizing {
         Self {
             width: AxisSize::Fixed { value: width },
             height: AxisSize::Auto,
+            fallback: None,
         }
     }
 
@@ -133,6 +139,7 @@ impl NodeSizing {
         Self {
             width: AxisSize::Auto,
             height: AxisSize::Fixed { value: height },
+            fallback: None,
         }
     }
 
@@ -156,17 +163,40 @@ impl NodeSizing {
     }
 
     #[must_use]
-    pub fn is_valid(self) -> bool {
-        self.width.is_valid() && self.height.is_valid()
+    pub const fn with_fallback(mut self, size: CanvasSize) -> Self {
+        self.fallback = Some(size);
+        self
     }
 
     #[must_use]
-    pub fn resolve(self, measured: Option<CanvasSize>, fallback: CanvasSize) -> CanvasSize {
+    pub fn is_valid(self) -> bool {
+        self.width.is_valid()
+            && self.height.is_valid()
+            && self.fallback.is_none_or(|s| s.is_positive_finite())
+    }
+
+    #[must_use]
+    pub fn resolve(self, measured: Option<CanvasSize>, default_fallback: CanvasSize) -> CanvasSize {
+        self.resolve_axes(
+            [measured.map(|s| s.width), measured.map(|s| s.height)],
+            default_fallback,
+        )
+    }
+
+    /// Resolve each axis independently, including after a fixed dimension is released.
+    #[must_use]
+    pub fn resolve_axes(
+        self,
+        measured: [Option<f32>; 2],
+        default_fallback: CanvasSize,
+    ) -> CanvasSize {
+        let fb = self
+            .fallback
+            .filter(|s| s.is_positive_finite())
+            .unwrap_or(default_fallback);
         CanvasSize::new(
-            self.width
-                .resolve(measured.map(|s| s.width), fallback.width),
-            self.height
-                .resolve(measured.map(|s| s.height), fallback.height),
+            self.width.resolve(measured[0], fb.width),
+            self.height.resolve(measured[1], fb.height),
         )
     }
 }

@@ -281,8 +281,13 @@ impl CanvasEngine {
             self.clicks.clear();
             self.start_minimap(target, sample, ctx.minimap_rect)
         } else if primary && matches!(hit, HitTarget::OffscreenIndicator(_)) {
-            self.clicks
-                .begin(hit, part, sample, profile.gestures.canvas_drag_threshold_px);
+            self.clicks.begin(
+                hit,
+                part,
+                sample,
+                profile.gestures.canvas_drag_threshold_px,
+                &profile.gestures,
+            );
             self.pointer = Some(HeldPointer::Click {
                 part,
                 start: sample.view_pos,
@@ -647,7 +652,8 @@ impl CanvasEngine {
                 } else {
                     profile.gestures.canvas_drag_threshold_px
                 };
-                self.clicks.begin(hit, part, sample, threshold);
+                self.clicks
+                    .begin(hit, part, sample, threshold, &profile.gestures);
             }
             HitTarget::Node(_) | HitTarget::Bend(_) | HitTarget::Resize(..) if track => {
                 let threshold = if matches!(hit, HitTarget::Node(node) if self.container_interior(target, node, sample))
@@ -658,7 +664,8 @@ impl CanvasEngine {
                 } else {
                     profile.gestures.node_drag_threshold_px
                 };
-                self.clicks.begin(hit, part, sample, threshold);
+                self.clicks
+                    .begin(hit, part, sample, threshold, &profile.gestures);
             }
             _ => self.clicks.clear(),
         }

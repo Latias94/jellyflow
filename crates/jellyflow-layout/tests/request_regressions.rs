@@ -247,6 +247,7 @@ fn fitted_layout_prefers_valid_card_measurements_over_placement_sizes() {
     let member = graph.add_node(
         Node::new("measured card", CanvasPoint::new(24.0, 24.0), ())
             .with_sizing(NodeSizing {
+                fallback: None,
                 width: AxisSize::Auto,
                 height: AxisSize::range(Some(60.0), Some(150.0)),
             })
