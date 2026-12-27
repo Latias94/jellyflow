@@ -467,6 +467,60 @@ fn merged_sources_support_multiple_placements_in_both_directions() {
     assert_eq!(index.cards[&1], [b].into());
 }
 #[test]
+fn chapter_drop_appends_below_measured_members_in_one_undo_step() {
+    let passage = &build_initial_study_workspace().passages[0];
+    let mut graph = Graph::new();
+    let frame = graph.add_node(
+        chrome::new_topic(CanvasPoint::new(50., 70.))
+            .with_is_container(true)
+            .with_fixed_size(CanvasSize::new(320., 320.)),
+    );
+    let member =
+        graph.add_node(chrome::new_topic(CanvasPoint::new(74., 130.)).with_container(frame));
+    let mut store = StudyStore::new(graph.clone());
+    let mut layout = StudyLayout::new(frame);
+    layout.sizes.insert(member, CanvasSize::new(256., 123.));
+    let pending = PendingExcerpt::new(passage, |_| CanvasSize::new(256., 93.));
+    let id = pending.spec.id;
+    let request = DropRequest::new(
+        DropPreview::new(
+            DropIntent::InsideContainer { container: frame },
+            Some(frame),
+            None,
+        ),
+        vec![],
+        vec![],
+        CanvasPoint::default(),
+        CanvasPoint::default(),
+        Some(passage.id.clone()),
+        ChangeBatch::default(),
+    );
+    assert!(matches!(
+        store.handle_drop(request, &layout, Some(pending), |_| panic!(
+            "measured twice"
+        )),
+        DropCommitOutcome::Committed { .. }
+    ));
+    let node = store.card(id).unwrap();
+    assert_eq!(node.container, Some(frame));
+    assert_eq!(node.pos, CanvasPoint::new(74., 130. + 123. + 16.));
+    assert!(store.document_mut().undo());
+    assert_eq!(store.graph(), &graph);
+}
+
+#[test]
+fn summary_shape_is_independent_of_branch_color_mode() {
+    let mut theme = StudyPreset::study_cards().theme.clone();
+    theme.skeleton.summary_bracket_shape = jellyflow::SummaryBracketShape::StraightBar;
+    for mode in [CanvasMode::Mindmap, CanvasMode::SpatialHypertext] {
+        assert_eq!(
+            mode.profile(&theme).scene.summary_bracket_shape,
+            theme.skeleton.summary_bracket_shape
+        );
+    }
+}
+
+#[test]
 fn premeasured_drag_commits_the_preview_identity_and_position() {
     let p = &build_initial_study_workspace().passages[0];
     let mut g = Graph::new();

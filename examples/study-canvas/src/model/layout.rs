@@ -6,8 +6,8 @@ use jellyflow::{
 use jellyflow_layout::{
     BilateralBalancePolicy, ContainerFitGeometry, ContainerFitMode, ContainerFitOptions,
     GroupPadding, LayoutAlgorithm, LayoutApplyOptions, LayoutConstraints, LayoutError,
-    LayoutGeometry, LayoutRequest, LayoutScope, LayoutSpacing, RadialOptions, ShoalOptions,
-    TreeForestPolicy, TreeMode, TreeOptions, fit_containers, layout,
+    LayoutGeometry, LayoutRequest, LayoutScope, LayoutSpacing, ShoalOptions, fit_containers,
+    layout,
 };
 use jellyflow_mindmap::{MindmapLayout, MindmapPolicy, MindmapRadialOptions};
 
@@ -75,36 +75,14 @@ impl ActiveLayout {
     }
 
     fn algorithm(self) -> LayoutAlgorithm {
-        let mode = match self {
-            Self::Bilateral => TreeMode::Bilateral,
-            Self::TopDown => TreeMode::TopDown,
-            Self::Radial(options) => {
-                let spacing = self.policy().spacing;
-                let mut radial = RadialOptions::default()
-                    .with_direction(options.direction)
-                    .with_source(options.source);
-                radial.node_gap = spacing.nodesep;
-                radial.rank_gap = spacing.ranksep;
-                radial.component_gap = spacing.edgesep;
-                radial.margin = options.margin;
-                radial.include_containers = options.include_containers;
-                return LayoutAlgorithm::Radial(radial);
-            }
-            Self::Right => TreeMode::Right,
-            Self::Left => TreeMode::Left,
-            Self::Outline => TreeMode::IndentOutline,
-            Self::ShoalDag => {
-                let mut options = ShoalOptions::default().with_include_branch_hierarchy(true);
-                options.spacing = SPACING;
-                return LayoutAlgorithm::Shoal(options);
-            }
-        };
-        LayoutAlgorithm::Tree(
-            TreeOptions::new(mode)
-                .with_forest_policy(TreeForestPolicy::PreserveRootPositions)
-                .with_balance_policy(BilateralBalancePolicy::KeepExistingSide)
-                .with_gaps(SPACING.nodesep, SPACING.ranksep),
-        )
+        if self == Self::ShoalDag {
+            let mut options = ShoalOptions::default().with_include_branch_hierarchy(true);
+            options.spacing = SPACING;
+            LayoutAlgorithm::Shoal(options)
+        } else {
+            self.policy()
+                .layout_algorithm(BilateralBalancePolicy::KeepExistingSide)
+        }
     }
 }
 

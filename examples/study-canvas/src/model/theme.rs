@@ -63,6 +63,8 @@ impl StudyPreset {
 
     pub fn appearance(&self) -> CanvasAppearance {
         CanvasAppearance::default()
+            // Compact cards size themselves so centered underline strokes can cross their bounds.
+            .with_lock_simplified_lod_size(false)
             // Keep the core structural emphasis scale across all six presets.
             .with_edge_emphasis(jellyflow::EdgeEmphasisMode::Default)
             .with_comfortable_hit_targets()

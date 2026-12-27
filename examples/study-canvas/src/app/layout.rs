@@ -215,7 +215,12 @@ impl StudyCanvasWorkspace {
                 let size = canvas.viewport_size();
                 let mut engine = canvas.engine_mut();
                 engine.begin_frame_into(store, size, mount);
-                let _ = engine.finish_frame_measurements_into(store, mount, measurements, frame);
+                let status =
+                    engine.finish_frame_measurements_into(store, mount, measurements, frame);
+                if status != jellyflow::FinishFrameStatus::Accepted {
+                    // Let the next native frame remeasure against the current document.
+                    window.refresh();
+                }
             });
         }
         let mut profile = self.canvas_mode.profile(&preset.theme);

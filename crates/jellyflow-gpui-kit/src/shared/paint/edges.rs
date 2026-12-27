@@ -1,11 +1,15 @@
 use super::Wire;
 use crate::backend::{Bounds, Hsla, Pixels, Window};
-use crate::{CanvasAppearance, EdgeStyle};
-use jellyflow::EdgeStyleTarget;
-use jellyflow::{CanvasView, EdgeCrossingGap, EdgeInkInput, EdgePaintPlan, ViewEdgeId, ViewRect};
 #[cfg(test)]
-use jellyflow::{EdgeKind, EdgeVisualOptions, ViewportTransform, resolve_edge_visual_spec};
+use crate::{CanvasAppearance, EdgeStyle};
+use jellyflow::{CanvasView, EdgeInkPlan, EdgePaintOrderItem, EdgePaintPlan, FramePlan};
+#[cfg(test)]
+use jellyflow::{
+    EdgeInkInput, EdgeKind, EdgeVisualOptions, ViewEdgeId, ViewportTransform,
+    resolve_edge_visual_spec,
+};
 
+#[cfg(test)]
 fn aggregate(
     groups: &mut jellyflow::TrunkStyleAccumulator<Hsla>,
     plan: &EdgePaintPlan,
@@ -48,115 +52,14 @@ pub(super) fn paint_fork_trunks(
         paint(std::slice::from_ref(t), wire.0.start_color, wire.0.width_px);
     }
 }
-#[derive(Default)]
-pub(in crate::shared) struct ResolvedEdgeStyles {
-    // Resting edges, elevated edges, brackets, shared trunks, exiting trunks, exiting edges. Empty without a resolver.
-    pub items: Vec<EdgeStyle>,
-    pub preview: Option<EdgeStyle>,
-}
-
-impl ResolvedEdgeStyles {
-    pub fn clear(&mut self) {
-        self.items.clear();
-        self.preview = None;
-    }
-
-    /// Keep the painter order stable for both corridor measurement and drawing.
-    pub fn resolve<'a>(
-        &mut self,
-        frame: &'a jellyflow::FramePlan,
-        mut resolve: impl FnMut(EdgeStyleTarget<'a>) -> EdgeStyle,
-    ) {
-        let plan = &frame.edge_plan;
-        let targets = plan
-            .resting_edges
-            .iter()
-            .chain(&plan.elevated_edges)
-            .map(|item| EdgeStyleTarget::from_edge_item(item, &frame.presentation))
-            .chain(
-                plan.summary_brackets
-                    .iter()
-                    .map(EdgeStyleTarget::from_summary_bracket),
-            )
-            .chain(plan.shared_trunks.iter().map(EdgeStyleTarget::from_trunk))
-            .chain(
-                frame
-                    .exiting_trunks
-                    .iter()
-                    .map(|item| EdgeStyleTarget::ExitingTrunk { item }),
-            )
-            .chain(
-                frame
-                    .exiting_edges
-                    .iter()
-                    .map(|item| EdgeStyleTarget::ExitingEdge { item }),
-            );
-        self.items.extend(targets.map(&mut resolve));
-        self.preview = frame
-            .presentation
-            .connection_preview
-            .as_ref()
-            .filter(|preview| preview.path.is_some())
-            .map(EdgeStyleTarget::from_connection_preview)
-            .map(resolve);
-    }
-
-    pub(in crate::shared) fn corridor_half_width(
-        &self,
-        frame: &jellyflow::FramePlan,
-        appearance: &CanvasAppearance,
-        scratch: &mut super::StrokeBuffers,
-    ) -> f32 {
-        let plan = &frame.edge_plan;
-        let palette = &appearance.theme.edges;
-        let zoom = frame.viewport.zoom;
-        let width = appearance.edge_width;
-        let style = |i: usize| self.items.get(i).copied().unwrap_or_default();
-        let mut max = 0_f32;
-        let groups = &mut scratch.corridor_groups;
-        aggregate(groups, plan, appearance, |i, _| style(i));
-        let start =
-            plan.resting_edges.len() + plan.elevated_edges.len() + plan.summary_brackets.len();
-        for (i, t) in plan.shared_trunks.iter().enumerate() {
-            if let Some(mut wire) = Wire::resolve(
-                groups
-                    .resolve(t, style(start + i), zoom, width)
-                    .with_emphasis_mode(appearance.edge_emphasis),
-                palette,
-            ) {
-                groups.finish_stem(t, &mut wire.0);
-                max = max.max(wire.0.corridor_half_width_px());
-            }
-        }
-        for (i, item) in plan
-            .resting_edges
-            .iter()
-            .chain(&plan.elevated_edges)
-            .enumerate()
-        {
-            let input =
-                EdgeInkInput::from_edge_item(item, &frame.presentation, style(i), zoom, width)
-                    .with_emphasis_mode(appearance.edge_emphasis);
-            if let Some(mut wire) = Wire::resolve(input, palette) {
-                groups.join_leg(item, &mut wire.0);
-                max = max.max(wire.0.corridor_half_width_px());
-            }
-        }
-        max
-    }
-}
-
 pub(in crate::shared) struct EdgePaintContext<'a> {
     pub bounds: Bounds<Pixels>,
     pub view: &'a CanvasView,
     pub crossing_policy: jellyflow::EdgeCrossingPolicy,
     pub frame: &'a jellyflow::FramePlan,
-    pub appearance: &'a CanvasAppearance,
-    pub resolved_styles: &'a ResolvedEdgeStyles,
+    pub ink: &'a EdgeInkPlan<Hsla>,
     pub label_rects: &'a jellyflow::paint::EdgeLabelPassScratch,
     pub scratch: &'a mut super::StrokeBuffers,
-    pub edge_anim_phase: f32,
-    pub reduce_motion: bool,
 }
 
 pub(super) fn adjacent_legs(plan: &EdgePaintPlan, index: usize) -> &[jellyflow::EdgePaintItem] {
@@ -172,61 +75,21 @@ pub(super) fn adjacent_legs(plan: &EdgePaintPlan, index: usize) -> &[jellyflow::
     &plan.resting_edges[..len]
 }
 
-/// Paints Phase B edges and brackets. Returns whether visible ink requests another animation frame.
-pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut Window) -> bool {
-    let EdgePaintContext {
-        bounds,
-        view,
-        frame,
-        crossing_policy,
-        appearance,
-        resolved_styles,
-        label_rects,
-        scratch,
-        edge_anim_phase,
-        reduce_motion,
-    } = context;
-    let plan = &frame.edge_plan;
-    let presentation = &frame.presentation;
-    let exiting_trunks = &frame.exiting_trunks;
-    let exiting = &frame.exiting_edges;
-    scratch.crossings = crossing_policy;
-    let viewport = view.viewport();
+pub(in crate::shared) fn paint_exiting_edges(
+    bounds: Bounds<Pixels>,
+    frame: &FramePlan,
+    ink: &EdgeInkPlan<Hsla>,
+    scratch: &mut super::StrokeBuffers,
+    window: &mut Window,
+) {
+    let viewport = frame.viewport;
     if !viewport.is_valid() {
-        return false;
+        return;
     }
-    let mut any_animated = false;
-
-    let style_at = |index: usize| {
-        resolved_styles
-            .items
-            .get(index)
-            .copied()
-            .unwrap_or_default()
-    };
-
-    let palette = &appearance.theme.edges;
-    let dim_opacity = appearance.chrome.dimmed_edge_opacity;
-    let mut groups = std::mem::take(&mut scratch.groups);
-    groups.retain_frame_exits(frame);
-    let ghost_start = plan.resting_edges.len()
-        + plan.elevated_edges.len()
-        + plan.summary_brackets.len()
-        + plan.shared_trunks.len();
-    for (i, ghost) in exiting_trunks.iter().enumerate() {
-        let input = groups
-            .exiting_trunk_input(
-                ghost,
-                style_at(ghost_start + i),
-                viewport.zoom,
-                appearance.edge_width,
-            )
-            .with_emphasis_mode(appearance.edge_emphasis)
-            .with_dimmed_edge_opacity(dim_opacity);
-        if let Some(mut wire) = Wire::resolve(input, palette) {
-            groups.finish_stem(&ghost.trunk, &mut wire.0);
-            wire.0.tapered = true;
-            wire.paint_commands(
+    for (i, ghost) in frame.exiting_trunks.iter().enumerate() {
+        if let Some(mut stem) = ink.exiting_trunk(i).copied() {
+            stem.tapered = true;
+            Wire(stem).paint_commands(
                 bounds,
                 viewport,
                 ghost.commands(),
@@ -236,18 +99,9 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
             );
         }
     }
-    for (i, edge) in exiting.iter().enumerate() {
-        let input = groups
-            .exiting_edge_input(
-                edge,
-                style_at(ghost_start + exiting_trunks.len() + i),
-                viewport.zoom,
-                appearance.edge_width,
-            )
-            .with_emphasis_mode(appearance.edge_emphasis)
-            .with_dimmed_edge_opacity(dim_opacity);
-        if let Some(wire) = Wire::resolve(input, palette) {
-            wire.paint(
+    for (i, edge) in frame.exiting_edges.iter().enumerate() {
+        if let Some(leg) = ink.exiting_edge(i) {
+            Wire(*leg).paint(
                 bounds,
                 viewport,
                 edge.path.as_ref().into(),
@@ -257,157 +111,118 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
             );
         }
     }
+}
 
-    aggregate(&mut groups, plan, appearance, |i, _| style_at(i));
-    let trunk_start =
-        plan.resting_edges.len() + plan.elevated_edges.len() + plan.summary_brackets.len();
-    // Only the last trunk and a contiguous prefix of the resting layer are
-    // adjacent in painter order. Never lift a leg over intervening ink.
-    let mut batched = 0;
-    for (i, t) in plan.shared_trunks.iter().enumerate() {
-        let adjacent = adjacent_legs(plan, i);
-        let input = groups
-            .resolve(
-                t,
-                style_at(trunk_start + i),
-                viewport.zoom,
-                appearance.edge_width,
-            )
-            .with_emphasis_mode(appearance.edge_emphasis)
-            .with_dimmed_edge_opacity(dim_opacity)
-            .with_motion(reduce_motion, f64::from(edge_anim_phase));
-        if let Some(mut wire) = Wire::resolve(input, palette)
-            && let Some(commands) = plan.trunk_commands(t)
-        {
-            groups.finish_stem(t, &mut wire.0);
-            // Submit every arm to the same nonzero fill, including translucent tees.
-            wire.0.tapered = true;
-            if wire.0.start_color.a < 1. && !wire.0.has_gradient && !adjacent.is_empty() {
-                scratch.composite = Some(super::stroke::ribbon_builder());
-            }
-            any_animated |= wire.paint_commands(
-                bounds,
-                viewport,
-                commands,
-                (&[], plan.trunk_crossing_gaps(t)),
-                scratch,
-                window,
-            ) && wire.0.moving;
-            if scratch.composite.is_some() {
-                for (index, item) in adjacent.iter().enumerate() {
-                    let input = EdgeInkInput::from_edge_item(
-                        item,
-                        presentation,
-                        style_at(index),
-                        viewport.zoom,
-                        appearance.edge_width,
-                    )
-                    .with_emphasis_mode(appearance.edge_emphasis)
-                    .with_dimmed_edge_opacity(dim_opacity)
-                    .with_motion(reduce_motion, f64::from(edge_anim_phase));
-                    let Some(mut leg) = Wire::resolve(input, palette) else {
-                        break;
-                    };
-                    if leg.0.start_color != wire.0.start_color
-                        || leg.0.has_gradient
-                        || leg.0.halo.is_some()
-                    {
-                        break;
-                    }
-                    let Some(path) = plan.path(item, view) else {
-                        break;
-                    };
-                    groups.join_leg(item, &mut leg.0);
-                    let labels = item
-                        .authored_edge()
-                        .map_or(&[][..], |id| label_rects.knockouts_for_edge(id));
-                    any_animated |= leg.paint(
-                        bounds,
-                        viewport,
-                        path,
-                        (labels, plan.crossing_gaps(item)),
-                        scratch,
-                        window,
-                    ) && leg.0.moving;
-                    batched += 1;
-                }
-                if let Some(builder) = scratch.composite.take()
-                    && let Ok(path) = builder.build()
-                {
-                    window.paint_path(path, wire.0.start_color);
-                }
-            }
-        }
+/// Paints live edges and brackets. Returns whether visible ink requests another animation frame.
+pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut Window) -> bool {
+    use EdgePaintOrderItem::*;
+    let EdgePaintContext {
+        bounds,
+        view,
+        frame,
+        crossing_policy,
+        ink,
+        label_rects,
+        scratch,
+    } = context;
+    let plan = &frame.edge_plan;
+    let viewport = frame.viewport;
+    if !viewport.is_valid() {
+        return false;
     }
-    let mut paint = |item: Option<&jellyflow::EdgePaintItem>,
-                     path: jellyflow::EdgePathView<'_>,
-                     input: EdgeInkInput<Hsla>,
-                     labels: &[ViewRect],
-                     gaps: &[EdgeCrossingGap]| {
-        if let Some(mut wire) = Wire::resolve(
-            input
-                .with_emphasis_mode(appearance.edge_emphasis)
-                .with_dimmed_edge_opacity(dim_opacity)
-                .with_motion(reduce_motion, f64::from(edge_anim_phase)),
-            palette,
-        ) {
-            if let Some(item) = item {
-                groups.join_leg(item, &mut wire.0);
-            }
-            any_animated |= wire.paint(bounds, viewport, path, (labels, gaps), scratch, window)
-                && wire.0.moving;
-        }
-    };
-    let elevated_start = plan.resting_edges.len();
-    let bracket_start = elevated_start + plan.elevated_edges.len();
-    for (elevated, offset, edges) in [
-        (false, 0, &plan.resting_edges),
-        (true, elevated_start, &plan.elevated_edges),
-    ] {
-        for (index, item) in edges.iter().enumerate() {
-            if !elevated && index < batched {
+    scratch.crossings = crossing_policy;
+    let mut any_animated = false;
+    let mut batched = 0;
+    for layer in plan.draw_order() {
+        let (item, style) = match layer {
+            SharedTrunk(i) => {
+                let t = &plan.shared_trunks[i];
+                let (Some(mut wire), Some(commands)) = (
+                    ink.shared_trunk(i).copied().map(Wire),
+                    plan.trunk_commands(t),
+                ) else {
+                    continue;
+                };
+                // Only a contiguous prefix of the resting layer can share the last stem's fill.
+                let adjacent = adjacent_legs(plan, i);
+                // Submit every arm to the same nonzero fill, including translucent tees.
+                wire.0.tapered = true;
+                if wire.0.start_color.a < 1. && !wire.0.has_gradient && !adjacent.is_empty() {
+                    scratch.composite = Some(super::stroke::ribbon_builder());
+                }
+                any_animated |= wire.paint_commands(
+                    bounds,
+                    viewport,
+                    commands,
+                    (&[], plan.trunk_crossing_gaps(t)),
+                    scratch,
+                    window,
+                ) && wire.0.moving;
+                if scratch.composite.is_some() {
+                    for (index, item) in adjacent.iter().enumerate() {
+                        let Some(leg) = ink.resting_edge(index).copied().map(Wire) else {
+                            break;
+                        };
+                        if leg.0.start_color != wire.0.start_color
+                            || leg.0.has_gradient
+                            || leg.0.halo.is_some()
+                        {
+                            break;
+                        }
+                        let Some(path) = plan.path(item, view) else {
+                            break;
+                        };
+                        let labels = item
+                            .authored_edge()
+                            .map_or(&[][..], |id| label_rects.knockouts_for_edge(id));
+                        any_animated |= leg.paint(
+                            bounds,
+                            viewport,
+                            path,
+                            (labels, plan.crossing_gaps(item)),
+                            scratch,
+                            window,
+                        ) && leg.0.moving;
+                        batched += 1;
+                    }
+                    if let Some(builder) = scratch.composite.take()
+                        && let Ok(path) = builder.build()
+                    {
+                        window.paint_path(path, wire.0.start_color);
+                    }
+                }
                 continue;
             }
-            if let Some(path) = plan.path(item, view) {
-                let labels = match item.view_edge {
-                    ViewEdgeId::Authored(id) => label_rects.knockouts_for_edge(id),
-                    ViewEdgeId::Structural(_) => &[],
-                };
-                paint(
-                    Some(item),
-                    path,
-                    EdgeInkInput::from_edge_item(
-                        item,
-                        presentation,
-                        style_at(offset + index),
-                        viewport.zoom,
-                        appearance.edge_width,
-                    ),
-                    labels,
-                    plan.crossing_gaps(item),
-                );
+            RestingEdge(i) if i < batched => continue,
+            RestingEdge(i) => (&plan.resting_edges[i], ink.resting_edge(i)),
+            ElevatedEdge(i) => (&plan.elevated_edges[i], ink.elevated_edge(i)),
+            RestingBracket(i) | ElevatedBracket(i) => {
+                if let Some(bracket) = ink.summary_bracket(i)
+                    && let Some(path) = plan.bracket_path(&plan.summary_brackets[i])
+                {
+                    any_animated |=
+                        Wire(*bracket).paint(bounds, viewport, path, (&[], &[]), scratch, window)
+                            && bracket.moving;
+                }
+                continue;
             }
-        }
-        for (index, item) in plan.summary_brackets.iter().enumerate() {
-            if item.is_elevated() == elevated
-                && let Some(path) = plan.bracket_path(item)
-            {
-                paint(
-                    None,
-                    path,
-                    EdgeInkInput::from_summary_bracket(
-                        item,
-                        style_at(bracket_start + index),
-                        viewport.zoom,
-                        appearance.edge_width,
-                    ),
-                    &[],
-                    &[],
-                );
-            }
+        };
+        if let Some(leg) = style
+            && let Some(path) = plan.path(item, view)
+        {
+            let labels = item
+                .authored_edge()
+                .map_or(&[][..], |id| label_rects.knockouts_for_edge(id));
+            any_animated |= Wire(*leg).paint(
+                bounds,
+                viewport,
+                path,
+                (labels, plan.crossing_gaps(item)),
+                scratch,
+                window,
+            ) && leg.moving;
         }
     }
-    scratch.groups = groups;
     any_animated
 }
 
@@ -724,10 +539,13 @@ fn exits_retain_individual_branch_and_trunk_styles_through_color_overrides() {
                 0.6 * ghost.opacity
             };
             let exit = groups.exiting_edge_input(ghost, recolor, 1., 2.);
-            assert_eq!(
-                exit.style,
-                style.with_color(colors.invalid).with_opacity(opacity)
-            );
+            let mut expected = style.with_color(colors.invalid).with_opacity(opacity);
+            // Only the stem owns a source marker at a shared junction.
+            if ghost.view_edge != ViewEdgeId::Authored(ids[3]) {
+                assert!(ghost.trunk_group.is_some());
+                expected.source_marker = None;
+            }
+            assert_eq!(exit.style, expected);
         }
         groups.clear();
     }

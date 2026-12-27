@@ -181,6 +181,7 @@ impl StudyStore {
         {
             return self.attach_to_edge(request, edge, label_slot, position, progress, pending);
         }
+        let mut policy = layout.mode.policy();
         let mut geometry = layout.geometry();
         let mut external = if let Some(id) = &request.external_payload_id {
             let Some(mut excerpt) =
@@ -213,6 +214,8 @@ impl StudyStore {
                 });
                 node.pos = CanvasPoint::new(frame.pos.x + 24., y);
                 node.expand_container = true;
+                policy.container_drop_placement =
+                    jellyflow_mindmap::ContainerDropPlacement::PreserveProvidedPosition;
             }
             Some(excerpt)
         } else {
@@ -240,7 +243,6 @@ impl StudyStore {
         } else {
             if let Some(PendingExcerpt { node, .. }) = &mut external {
                 let size = geometry.node_sizes[&node.id];
-                let policy = layout.mode.policy();
                 if let Some(pos) = root_drop_position(
                     self,
                     &request.preview,
@@ -281,7 +283,7 @@ impl StudyStore {
 
         handle_mindmap_drop(
             &mut self.document,
-            &layout.mode.policy(),
+            &policy,
             &geometry,
             &mut LayoutScratch::default(),
             request,
@@ -481,14 +483,7 @@ impl MindmapCommitTarget for StudyStore {
         let outcome = self.document.try_transaction_receipt::<MindmapError>(|tx| {
             for placement in &plan.create_nodes {
                 let node = if let Some(template) = staged.get(&placement.spec.id) {
-                    let mut node = placement.into_node(template.data.clone());
-                    node.kind.clone_from(&template.kind);
-                    node.deletable = template.deletable;
-                    node.draggable = template.draggable;
-                    node.selectable = template.selectable;
-                    node.resizable = template.resizable;
-                    node.z_index = template.z_index;
-                    node
+                    placement.apply_to_node(template.clone())
                 } else {
                     let title = if placement.branch_summary.is_some() {
                         "Summary"

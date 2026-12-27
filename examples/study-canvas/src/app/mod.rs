@@ -46,8 +46,8 @@ use jellyflow_gpui_kit::{
 use jellyflow_layout::{EdgeRouteRequest, LayoutGeometry, LayoutScratch, route_edges};
 use jellyflow_mindmap::{
     CollectorTarget, CompactionOptions, MindmapCommand, PendingNodeSpec, SiblingPosition,
-    apply_mindmap_plan_to_engine, plan_ghost_slot, plan_mindmap_command,
-    pop_reveal_return_compacted, reveal_node_compacted_with_options,
+    apply_mindmap_command_to_engine, apply_mindmap_plan_to_engine, plan_ghost_slot_with_spec,
+    plan_mindmap_command, pop_reveal_return_compacted, reveal_node_compacted_with_options,
     sync_and_animate_from_snapshot, sync_fold_compaction, toggle_fold_compacted,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -328,45 +328,22 @@ impl StudyCanvasWorkspace {
             canvas.on_drag_preview(move |store, view, preview, roots| {
                 let mut policy = preview_layout.borrow().mode.policy();
 
-                let mut scratch = LayoutScratch::default();
-                if !roots.is_empty() {
+                let pending = preview_drag.borrow();
+                let spec = if roots.is_empty() {
+                    Some(&pending.as_ref()?.spec)
+                } else {
                     policy.container_fit = None;
-                    return plan_ghost_slot(store, view, &policy, preview, roots, &mut scratch);
-                }
-                let new_node = preview_drag.borrow().as_ref()?.spec.clone();
-                let command = match preview.intent {
-                    DropIntent::AsChild { parent, side } => MindmapCommand::InsertChild {
-                        parent,
-                        new_node,
-                        side: Some(side),
-                    },
-                    DropIntent::InsertSibling {
-                        parent: Some(_),
-                        before_node,
-                        after_node,
-                        side,
-                        ..
-                    } => MindmapCommand::InsertSibling {
-                        anchor: after_node.or(before_node)?,
-                        position: if after_node.is_some() {
-                            SiblingPosition::Before
-                        } else {
-                            SiblingPosition::After
-                        },
-                        new_node,
-                        side,
-                    },
-                    _ => return None,
+                    None
                 };
-                let plan = plan_mindmap_command(
+                plan_ghost_slot_with_spec(
                     store,
+                    view,
                     &policy,
-                    &preview_layout.borrow().geometry(),
-                    &mut scratch,
-                    &command,
+                    preview,
+                    roots,
+                    spec,
+                    &mut LayoutScratch::default(),
                 )
-                .ok()?;
-                Some(plan.preview_positions)
             });
             canvas
         });

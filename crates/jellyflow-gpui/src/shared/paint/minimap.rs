@@ -82,7 +82,7 @@ pub(in crate::shared) fn paint_minimap(
     window.with_content_mask(Some(mask), |window| {
         let paint_node = |node: &jellyflow::MiniMapNodeRect, window: &mut Window| {
             let style = resolve(node);
-            let container = node.is_container;
+            let ink = jellyflow::resolve_minimap_node_ink(node, &theme.minimap, Some(&style));
             let display = minimap_node_display_rect(node);
             let b = context.view_rect_to_window(display);
             let tint = |mut c: Hsla| {
@@ -91,37 +91,21 @@ pub(in crate::shared) fn paint_minimap(
                 }
                 c
             };
-            let bg = style.fill.unwrap_or(if container {
-                theme.minimap.container
-            } else if node.selected {
-                theme.minimap.node_selected
-            } else {
-                theme.minimap.node
-            });
-            let border = style.border.or(if container {
-                None
-            } else if node.selected {
-                Some(theme.minimap.node_selected)
-            } else if node.emphasis == NodeEmphasis::Highlighted {
-                Some(theme.minimap.viewport_stroke)
-            } else {
-                None
-            });
             let r = clamp_decoration(panel.node_corner_radius, display);
-            if let Some(color) = border {
+            if let Some((color, width)) = ink.border {
                 window.paint_quad(PaintQuad {
                     bounds: b,
                     corner_radii: Corners::all(px(r)),
-                    background: tint(bg).into(),
-                    border_widths: Edges::all(px(1.0)),
+                    background: tint(ink.fill).into(),
+                    border_widths: Edges::all(px(width)),
                     border_color: tint(color),
                     border_style: BorderStyle::Solid,
                 });
             } else {
-                window.paint_quad(fill(b, tint(bg)).corner_radii(px(r)));
+                window.paint_quad(fill(b, tint(ink.fill)).corner_radii(px(r)));
             }
             if let Some(color) = style.accent_bar
-                && let Some(strip) = minimap_accent_bar_rect(display, r, border.is_some())
+                && let Some(strip) = minimap_accent_bar_rect(display, r, ink.border.is_some())
             {
                 window.paint_quad(fill(context.view_rect_to_window(strip), tint(color)));
             }
