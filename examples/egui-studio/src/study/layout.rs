@@ -96,27 +96,13 @@ impl StudyScene {
 
     pub(super) fn fit_layout(&mut self, padding: f32, transition: Option<ViewportTransition>) {
         self.reveal_return.clear();
-        if !self.canvas.engine.is_layout_animating() {
-            self.canvas
-                .fit_content_avoiding_minimap(&self.store, padding, transition);
-            return;
-        }
-        // Frame the destination while the cards are still moving from their old rectangles.
-        let Some(metrics) = self.canvas.viewport_metrics() else {
-            return;
-        };
-        let panel = self.canvas.minimap_bounds();
-        self.canvas.with_engine_mut(&self.store, |engine, store| {
-            if let Some(bounds) = engine.view().content_bounds(store, false) {
-                engine.fit_bounds_avoiding_panel(
-                    bounds,
-                    metrics.viewport_size,
-                    panel,
-                    padding,
-                    transition,
-                );
-            }
-        });
+        self.canvas.fit_content_avoiding_panel_with_geometry(
+            &self.store,
+            self.canvas.minimap_bounds(),
+            padding,
+            transition,
+            jellyflow::FitGeometry::Resting,
+        );
     }
 
     pub(crate) fn fit_topics(&mut self, transition: Option<ViewportTransition>) {

@@ -209,20 +209,12 @@ impl ShaderScene {
             return false;
         };
         let options = LayoutApplyOptions::fitted(&request.geometry, ContainerFitOptions::default())
-            .with_position_epsilon(LAYOUT_EPSILON);
+            .with_position_epsilon(LAYOUT_EPSILON)
+            .with_size_epsilon(LAYOUT_EPSILON);
         let Ok(prepared) = stamped.prepare_apply(&self.canvas.engine, &self.store, &options) else {
             return false;
         };
-        let has_meaningful_delta = prepared.batch().changes.iter().any(|chg| match chg {
-            GraphChange::ResizeNode { node, sizing } => self
-                .store
-                .graph()
-                .nodes
-                .get(node)
-                .is_some_and(|n| !sizing_close(n.sizing, *sizing)),
-            _ => true,
-        });
-        if !has_meaningful_delta {
+        if prepared.batch().is_empty() {
             if animate {
                 self.status =
                     "Already aligned with Shoal DAG — drag nodes or click Scramble to preview auto-layout."
@@ -583,14 +575,4 @@ impl ShaderScene {
             _ => self.status = "The shader node changed during rename. Rename canceled.".into(),
         }
     }
-}
-fn sizing_close(a: NodeSizing, b: NodeSizing) -> bool {
-    use jellyflow::AxisSize;
-    let axis_eq = |x: AxisSize, y: AxisSize| match (x, y) {
-        (AxisSize::Fixed { value: vx }, AxisSize::Fixed { value: vy }) => {
-            (vx - vy).abs() <= LAYOUT_EPSILON
-        }
-        _ => x == y,
-    };
-    axis_eq(a.width, b.width) && axis_eq(a.height, b.height)
 }

@@ -3,11 +3,11 @@ use std::ops::{Deref, DerefMut};
 
 use egui::{Color32, Pos2, Rect, Response, Role, Sense, Ui, Vec2, WidgetInfo, vec2};
 use jellyflow::{
-    CanvasPaintLayer, CanvasPoint, CanvasRect, CanvasSize, CanvasView, ConnectionPreview,
-    DropCommitOutcome, DropIntent, DropPreview, DropRequest, EdgeAnchor, EdgeId, EdgeKind,
-    EdgeLabelItem, EdgeStyleTarget, HandlePosition, HostPartId, MeasuredPort, MiniMapNodeRect,
-    MiniMapProjection, NodeEmphasis, NodeId, NodeLayoutItem, NodeLod, PortId, PortMeasurement,
-    ViewPoint, ViewRect, ViewSize, ViewportTransform,
+    CanvasPaintLayer, CanvasPoint, CanvasRect, CanvasView, ConnectionPreview, DropCommitOutcome,
+    DropIntent, DropPreview, DropRequest, EdgeAnchor, EdgeId, EdgeKind, EdgeLabelItem,
+    EdgeStyleTarget, HandlePosition, HostPartId, MeasuredPort, MiniMapNodeRect, MiniMapProjection,
+    NodeEmphasis, NodeId, NodeLayoutItem, NodeLod, PortId, PortMeasurement, ViewPoint, ViewRect,
+    ViewSize, ViewportTransform,
 };
 use rustc_hash::FxHashMap;
 
@@ -432,18 +432,13 @@ impl NodeRenderContext<'_> {
         rect: Rect,
         label: Option<String>,
     ) -> Response {
-        let offset = (rect.min - self.rect.min) / self.zoom;
-        let size = rect.size() / self.zoom;
-        let bounds = CanvasRect::new(
-            CanvasPoint::new(offset.x, offset.y),
-            CanvasSize::new(size.x, size.y),
+        let bounds = ViewRect::new(
+            ViewPoint::new(rect.left(), rect.top()),
+            ViewSize::new(rect.width(), rect.height()),
         );
-        if bounds.is_positive_finite() {
-            let measured = MeasuredPort {
-                id: port,
-                side,
-                rect_in_node: bounds,
-            };
+        let origin = ViewPoint::new(self.rect.left(), self.rect.top());
+        if let Some(measured) = MeasuredPort::from_view_rect(port, side, bounds, origin, self.zoom)
+        {
             match &mut self.ports {
                 PortMeasurement::Empty => self.ports = PortMeasurement::Measured(vec![measured]),
                 PortMeasurement::Measured(ports) => ports.push(measured),

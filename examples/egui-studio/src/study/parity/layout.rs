@@ -211,6 +211,39 @@ fn all_presets_drive_layout_surface_and_branch_styles() {
 }
 
 #[test]
+fn flat_card_uses_the_resolved_screen_baseline_and_dimmed_ink() {
+    use jellyflow::{BranchAttachment, ViewPoint, ViewRect};
+    let theme = MindmapTheme::organic_underline_light();
+    let node = theme.resolve_summary_style(1, Some(1)).node;
+    let line = theme
+        .resolve_fallback_underline(
+            &node,
+            false,
+            ViewRect::new(ViewPoint::new(10., 20.), ViewSize::new(100., 40.)),
+            4.,
+            Some(BranchAttachment::bottom_underline_ratio(1, 0.75).with_inset_px(3.)),
+        )
+        .unwrap();
+    let mut output = Context::default().run_ui(RawInput::default(), |ui| {
+        styles::paint_flat_card(
+            ui.painter(),
+            Rect::from_min_size(pos2(10., 20.), vec2(100., 40.)),
+            NodeLod::Full,
+            Color32::RED,
+            false,
+            Some(line),
+            0.5,
+        );
+    });
+    output.textures_delta.clear();
+    assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+        egui::Shape::LineSegment { points, stroke }
+            if *points == [pos2(10., 38.), pos2(110., 38.)]
+                && stroke.width == line.width_px
+                && stroke.color == color(line.color).gamma_multiply(0.5))));
+}
+
+#[test]
 fn flat_overview_paints_an_accent_bar_and_selection() {
     let ctx = Context::default();
     let accent = Color32::from_rgb(24, 160, 94);
@@ -223,6 +256,7 @@ fn flat_overview_paints_an_accent_bar_and_selection() {
                 accent,
                 highlighted,
                 None,
+                1.,
             );
         });
         output.textures_delta.clear();

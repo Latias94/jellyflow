@@ -62,16 +62,8 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
         let style = callbacks
             .minimap_style
             .as_mut()
-            .map_or_else(crate::MiniMapNodeStyle::default, |style| {
-                style(source, node)
-            });
-        let base = if node.selected {
-            theme.node_selected
-        } else if node.is_container {
-            theme.container
-        } else {
-            theme.node
-        };
+            .map(|style| style(source, node));
+        let ink = jellyflow::resolve_minimap_node_ink(&node, theme, style.as_ref());
         let opacity = if node.emphasis == NodeEmphasis::Dimmed && !node.selected {
             finite_opacity(
                 appearance.chrome.dimmed_minimap_opacity,
@@ -89,18 +81,14 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
         } else {
             rect
         };
-        let border = style.border.or_else(|| {
-            (!node.is_container && (node.selected || node.emphasis == NodeEmphasis::Highlighted))
-                .then_some(theme.node_selected)
-        });
         let radius = clamp_decoration(panel.node_corner_radius, rect);
         tess.tessellate_rect(
             &egui::epaint::RectShape::new(
                 rect,
                 radius,
-                style.fill.unwrap_or(base).gamma_multiply(opacity),
-                border.map_or(Stroke::NONE, |color| {
-                    Stroke::new(1.0, color.gamma_multiply(opacity))
+                ink.fill.gamma_multiply(opacity),
+                ink.border.map_or(Stroke::NONE, |(color, width)| {
+                    Stroke::new(width, color.gamma_multiply(opacity))
                 }),
                 StrokeKind::Inside,
             ),
@@ -110,9 +98,9 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
             ViewPoint::new(rect.left(), rect.top()),
             ViewSize::new(rect.width(), rect.height()),
         );
-        if let Some(bar) = style.accent_bar
+        if let Some(bar) = style.and_then(|s| s.accent_bar)
             && let Some(strip) =
-                jellyflow::minimap_accent_bar_rect(snapped_view, radius, border.is_some())
+                jellyflow::minimap_accent_bar_rect(snapped_view, radius, ink.border.is_some())
         {
             let strip = Rect::from_min_size(
                 pos2(strip.origin.x, strip.origin.y),

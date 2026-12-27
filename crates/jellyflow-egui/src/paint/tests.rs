@@ -137,14 +137,11 @@ fn assert_feedback(cut: bool, splice: bool, expected: jellyflow::EdgeVisualRole)
     };
     let mut callbacks = FlowCanvasCallbacks::new(&mut render);
     callbacks.edge_style = Some(&mut resolve);
-    let (shapes, _) = painter.edges(
-        &graph,
-        &view,
-        &plan,
-        &presentation,
-        &mut callbacks,
-        &edges::LabelBounds::default(),
-    );
+    let mut frame = FramePlan::default();
+    frame.edge_plan = plan;
+    frame.presentation = presentation;
+    painter.resolve(&graph, &frame, &mut callbacks);
+    let (shapes, _) = painter.edges(&view, &frame.edge_plan, &edges::LabelBounds::default());
     assert_eq!(seen, [expected]);
     let palette = &painter.appearance.theme.edges;
     let color = if expected == jellyflow::EdgeVisualRole::KnifeCut {
@@ -353,14 +350,12 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
                 .with_speed(15.)
         };
         callbacks.edge_style = Some(&mut resolve);
-        let (shapes, animated) = painter.edges(
-            &graph,
-            &view,
-            &plan,
-            &presentation,
-            &mut callbacks,
-            &edges::LabelBounds::default(),
-        );
+        let mut frame = FramePlan::default();
+        frame.edge_plan = plan.clone();
+        frame.presentation = presentation.clone();
+        painter.resolve(&graph, &frame, &mut callbacks);
+        let (shapes, animated) =
+            painter.edges(&view, &frame.edge_plan, &edges::LabelBounds::default());
         assert_eq!(animated, !all_dim && opacity > 0.);
         if opacity == 0. {
             continue;
@@ -413,14 +408,11 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
     painter.projection.rect.min = pos2(1e12, 1e12);
     let mut render = |_: &mut egui::Ui, _: &Graph, _: &mut crate::NodeRenderContext<'_>| {};
     let mut callbacks = FlowCanvasCallbacks::new(&mut render);
-    let (shapes, _) = painter.edges(
-        &graph,
-        &view,
-        &plan,
-        &presentation,
-        &mut callbacks,
-        &edges::LabelBounds::default(),
-    );
+    let mut frame = FramePlan::default();
+    frame.edge_plan = plan;
+    frame.presentation = presentation;
+    painter.resolve(&graph, &frame, &mut callbacks);
+    let (shapes, _) = painter.edges(&view, &frame.edge_plan, &edges::LabelBounds::default());
     assert!(shapes.is_empty());
 }
 
@@ -750,14 +742,17 @@ fn deleted_rainbow_leg_and_trunk_keep_their_own_ink_across_exit_frames() {
         _ if target.authored_edge() == Some(ids[0]) => hidden,
         _ => leg,
     };
-    painter.edges(
+    painter.resolve(
         &store,
-        engine.view(),
-        &live.edge_plan,
-        &live.presentation,
+        &live,
         &mut FlowCanvasCallbacks::new(&mut render).with_edge_style_resolver(&mut resolve),
-        &Default::default(),
     );
+    painter.edges(engine.view(), &live.edge_plan, &Default::default());
+    let live_leg = (0..live.edge_plan.resting_edges.len())
+        .find_map(|i| painter.batch.ink_plan.resting_edge(i))
+        .copied()
+        .unwrap();
+    assert!(live_leg.shared_leg);
     store.delete([], ids);
     let gone = frame(&mut engine, &store);
     assert_eq!(
@@ -779,23 +774,26 @@ fn deleted_rainbow_leg_and_trunk_keep_their_own_ink_across_exit_frames() {
                 };
                 color.map_or(base, |c| base.with_color(c))
             };
-            painter.exits(
+            painter.resolve(
                 &store,
                 &gone,
                 &mut FlowCanvasCallbacks::new(&mut render).with_edge_style_resolver(&mut resolve),
-            )
+            );
+            let index = gone
+                .exiting_edges
+                .iter()
+                .position(|item| item.view_edge.authored_edge() == Some(ids[1]))
+                .unwrap();
+            let exiting = painter.batch.ink_plan.exiting_edge(index).unwrap();
+            assert!(exiting.shared_leg);
+            assert_eq!(exiting.width_px, live_leg.width_px);
+            assert_eq!(exiting.source_backoff_px, live_leg.source_backoff_px);
+            assert_eq!(exiting.source_marker, EdgeMarkerKind::None);
+            painter.exits(&gone)
         };
         let actual = paint(false);
         assert!(!actual.is_empty());
         assert_eq!(actual, paint(true));
-        // Clear the live batch just as the next frame does after painting ghosts.
-        painter.edges(
-            &store,
-            engine.view(),
-            &gone.edge_plan,
-            &gone.presentation,
-            &mut FlowCanvasCallbacks::new(&mut render),
-            &Default::default(),
-        );
+        painter.edges(engine.view(), &gone.edge_plan, &Default::default());
     }
 }

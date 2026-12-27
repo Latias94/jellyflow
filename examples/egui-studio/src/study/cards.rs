@@ -1,6 +1,16 @@
 use super::rename::EditorState;
 use super::*;
 
+trait FoldBadgeVisibility {
+    fn shows_fold_badge(&self) -> bool;
+}
+
+impl FoldBadgeVisibility for jellyflow::NodeLayoutItem {
+    fn shows_fold_badge(&self) -> bool {
+        self.accepts_adornments() && self.fold_badge_count().is_some()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct CardEvents {
     pub clicked_tag: Option<String>,
@@ -85,9 +95,6 @@ impl CardRenderer<'_> {
         }
 
         let style = styles::node_style(self.palette, theme, store, node.id, self.active_layout);
-        let underline = style
-            .fallback_underline_width_px(nc.item.has_structural_underline)
-            .map(|width| width * zoom.sqrt());
         let accent = color(style.accent);
         let surface = color(style.fill).gamma_multiply(alpha);
         let text_col = color(style.text).gamma_multiply(alpha);
@@ -151,9 +158,7 @@ impl CardRenderer<'_> {
             let width = nc.item.screen_size.width;
             let pad = vec2(style.padding_x_px, style.padding_y_px) * zoom;
             let badge_width = if nc.item.collapsed { 30.0 } else { 20.0 } * zoom;
-            let fold = nc.has_branch_children()
-                && nc.item.accepts_adornments()
-                && width > 2.0 * pad.x + badge_width;
+            let fold = nc.item.shows_fold_badge() && width > 2.0 * pad.x + badge_width;
             let badge = if fold { badge_width } else { 0.0 };
             let available = (width - 2.0 * pad.x - badge).max(1.0);
             let title = ui.painter().layout(
@@ -199,13 +204,24 @@ impl CardRenderer<'_> {
                 }
             } else {
                 let highlighted = nc.item.selected || nc.item.hovered || nc.is_drop_target();
+                let underline = theme.resolve_fallback_underline(
+                    &style,
+                    nc.item.has_structural_underline,
+                    jellyflow::ViewRect::new(
+                        jellyflow::ViewPoint::new(rect.left(), rect.top()),
+                        ViewSize::new(rect.width(), rect.height()),
+                    ),
+                    zoom,
+                    node.branch_connector.and_then(|c| c.attachment),
+                );
                 styles::paint_flat_card(
                     ui.painter(),
                     rect,
                     nc.item.lod,
-                    accent.gamma_multiply(alpha),
+                    accent,
                     highlighted,
                     underline,
+                    alpha,
                 );
             }
             if nc.item.lod == NodeLod::Overview {
@@ -402,7 +418,7 @@ impl CardRenderer<'_> {
                                     events.clicked_tag = Some(tag.clone());
                                 }
                             }
-                            if nc.item.accepts_adornments() && nc.has_branch_children() {
+                            if nc.item.shows_fold_badge() {
                                 let hidden = nc
                                     .item
                                     .collapsed

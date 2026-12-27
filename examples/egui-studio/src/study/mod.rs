@@ -45,7 +45,7 @@ use jellyflow_layout::{
 };
 use jellyflow_mindmap::{
     BranchPaletteCache, CollectorTarget, MindmapCommand, MindmapLayout, MindmapPolicy,
-    MindmapRadialOptions, MindmapTheme, NodeShape, ReflowPolicy, plan_ghost_slot,
+    MindmapRadialOptions, MindmapTheme, NodeShape, ReflowPolicy, plan_ghost_slot_with_spec,
     plan_mindmap_command, pop_reveal_return_compacted, reveal_node_compacted,
 };
 
@@ -313,13 +313,11 @@ impl StudyScene {
         } else {
             MiniMapPlacement::BottomRight
         };
-        profile.scene.summary_bracket_shape = preset.bracket_shape();
+        theme.apply_to_profile(&mut profile);
         profile.scene.minimap.size = ViewSize::new(160., 102.);
         profile.connection.node_body_connect_modifier =
             jellyflow::NodeBodyConnectModifier::AltShift;
         profile.text = TextDragPolicy::SelectWhenSelected;
-        profile.scene.structural_connectors = theme.structural_connector_mode();
-        profile.drop.orientation = theme.layout().branch_layout_mode();
         if !topics {
             profile
                 .drop
@@ -411,9 +409,7 @@ impl StudyScene {
             _ => StudyLayoutMode::Bilateral,
         };
         let mut profile = *self.canvas.engine.profile();
-        profile.scene.structural_connectors = self.theme.structural_connector_mode();
-        profile.scene.summary_bracket_shape = preset.bracket_shape();
-        profile.drop.orientation = self.theme.layout().branch_layout_mode();
+        self.theme.apply_to_profile(&mut profile);
         // Take a full measurement pass even when the previous theme fitted at compact zoom.
         profile.scene.compact_zoom = None;
         profile.scene.overview_zoom = None;
